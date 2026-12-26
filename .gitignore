@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# SkillGuard runtime artifacts
+skillguard_quarantine/
+*_SKILLGUARD_REPORT.json
+.skillguard_stage_*
+.skillguard_bak_*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.bak
