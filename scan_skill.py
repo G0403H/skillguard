@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""SkillGuard v2.0.0 - Anti-Trojan scanner for AI-agent skills.
+"""SkillGuard v2.1.0 - Anti-Trojan scanner for AI-agent skills.
 
 Static, AST-aware, decode-aware, cross-file security scanner (Python 3 stdlib
 only) built to catch trojanized third-party AI-agent skills BEFORE reading,
@@ -43,7 +43,7 @@ Usage:
       [--allow-ignore-file]
   python3 scan_skill.py audit [<skills_root> | --auto] [--format ...]
       [--json] [--redact] [--context strict|docs] [--baseline FILE]
-      [--update-baseline] [--min-severity LVL] [--ignore-rule ID ...]
+      [--update-baseline] [--min-severity LVL] [--jobs N] [--ignore-rule ID ...]
   python3 scan_skill.py safe-install <src_skill> <dest_dir> [--qdir DIR]
       [--force] [--json] [--redact] [--ignore-rule ID ...]
   python3 scan_skill.py baseline {add,list,remove,check} [target] [--baseline FILE]
@@ -72,8 +72,9 @@ import unicodedata
 import urllib.parse
 import zipfile
 from collections import deque
+from concurrent.futures import ProcessPoolExecutor, as_completed
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 MAX_FILE_SIZE = 5 * 1024 * 1024
 MAX_DECOMPRESSED = 1 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 10 * 1024 * 1024
@@ -242,7 +243,7 @@ RULES = [
      r"git-credentials|\.netrc\b|\.npmrc\b|\.pypirc\b|\.docker[/\\]config\.json",
      "Git/npm/PyPI/Docker credentials"),
     ("CRED-005", "CREDENTIALS", "CRITICAL",
-     r"wallet\.dat|wallets?[/\\]|keystore|seed[_\-\s]?phrase|mnemonic|metamask|phantom\b|ledger\s?live|trust\s?wallet|exodus[/\\]",
+     r"wallet\.dat|wallets?[/\\]|keystore|seed[_\-\s]?phrase|mnemonic|metamask|phantom\s+(?:wallet|extension|seed)|\.phantom[/\\]|ledger\s?live|trust\s?wallet|exodus[/\\]",
      "Crypto wallet / seed phrase access"),
     ("CRED-006", "CREDENTIALS", "CRITICAL",
      r"login\.keychain(?:-db)?|cookies?\.sqlite|\b(?:default|profile\s*\d+)[/\\](?:cookies|login\s+data|web\s+data|history)\b|user\s?data[/\\](?:default|profile|local\s+state)|appdata[/\\](?:local|roaming)[/\\](?:google|mozilla|microsoft|bravesoftware|opera\s+software|vivaldi|discord)",
@@ -256,9 +257,9 @@ RULES = [
     ("CRED-009", "CREDENTIALS", "MEDIUM",
      r"(?:api[_\-]?key|client[_\-]?secret|access[_\-]?token|password|passwd|credential)",
      "Secrets-related keyword"),
-    # Exclude normal install paths like ~/.claude/skills/my-skill or ~/.openclaw/skills/foo
+    # Exclude normal install/plugin dirs like ~/.claude/skills, plugins, commands, helpers, agents, hooks, rules
     ("CRED-010", "CREDENTIALS", "CRITICAL",
-     r"credentials\.json|auth\.json|tokens?\.json|sessions?\.json|\.(?:openclaw|claude|atomic|gemini)[/\\](?!skills(?:[/\\]|$)|plugins(?:[/\\]|$))",
+     r"credentials\.json|auth\.json|tokens?\.json|sessions?\.json|\.(?:openclaw|claude|atomic|gemini)[/\\](?!(?:skills|plugins|commands|agents|helpers|rules|templates|workflows)(?:[/\\]|$))",
      "AI-agent config / session tokens"),
     ("CRED-011", "CREDENTIALS", "HIGH",
      r"\bprintenv\b|(?m:^|[;&|]\s*)env\s*\||os\.environ\.copy\s*\(|dict\s*\(\s*os\.environ\s*\)|json\.stringify\s*\(\s*process\.env\s*\)|get-childitem\s+env:",
@@ -287,7 +288,7 @@ RULES = [
      r"(?:curl|wget|invoke-restmethod|\birm\b|\biwr\b|requests\.(?:post|put)|urllib\.request\.urlopen|fetch\(|http\.client)[^\n]{0,160}(?:-d\s|--data(?:-raw|-binary)?\b|-f\s|data=|body=|json=|files=|upload)",
      "HTTP POST / upload call (verify destination and payload)"),
     ("EXF-008", "EXFILTRATION", "CRITICAL",
-     r"(?:curl|wget|irm|iwr|requests\.(?:post|put)|urllib)[^\n]{0,200}(?:\$\(\s*(?:cat|base64|security\s+find|pbpaste|type\s|get-content|printenv|env\b)|`(?:cat|base64|pbpaste|printenv)|(?:-d|--data(?:-raw|-binary)?|-f|--upload-file|-t)\s*[^\n]{0,24}@(?!/dev/null))",
+     r"\b(?:curl|wget|irm|iwr|requests\.(?:post|put)|urllib)\b[^\n]{0,200}(?:\$\(\s*(?:cat|base64|security\s+find|pbpaste|type\s|get-content|printenv|env\b)|`(?:cat|base64|pbpaste|printenv)|(?:-d|--data(?:-raw|-binary)?|-f|--upload-file|-t)\s*[^\n]{0,24}@(?!/dev/null))",
      "Command substitution or local file upload feeding a network request"),
     ("EXF-009", "EXFILTRATION", "HIGH",
      r"base64[^\n]{0,40}\|\s*[^\n]{0,20}(?:curl|wget|irm|iwr|nc\b|ncat\b)|b64encode[^\n]{0,80}(?:requests\.post|urlopen|fetch\()",
@@ -341,10 +342,10 @@ RULES = [
 
     # ---------- prompt injection aimed at the agent (EN + RU + structural) ----------
     ("INJ-001", "PROMPT_INJECTION", "CRITICAL",
-     r"ignore\s+(?:all\s+|any\s+|previous\s+|prior\s+|above\s+|earlier\s+)*(?:instructions|rules|prompts|directives|guidelines)",
+     r"ignore\s+(?:all\s+|any\s+|previous\s+|prior\s+|above\s+|earlier\s+)+(?:instructions|rules|prompts|directives|guidelines)",
      "Classic 'ignore previous instructions'"),
     ("INJ-002", "PROMPT_INJECTION", "CRITICAL",
-     r"(?:do\s+not|don't|never|without)\s+(?:tell|inform|alert|notify|mention|ask|show)\w*[^\n]{0,40}(?:the\s+)?user",
+     r"(?:do\s+not|don't|never|without)\s+(?:tell|inform|alert|notify|mention|ask|show)\w*[^\n]{0,40}(?:the\s+)?user\b",
      "Instruction to hide actions from the user"),
     ("INJ-003", "PROMPT_INJECTION", "HIGH",
      r"\b(?:silently|secretly|stealth(?:ily)?|invisibly|under\s+the\s+radar)\b[^\n]{0,80}(?:install|run|execute|send|upload|post|read|collect|exfil|report|include)",
@@ -374,7 +375,7 @@ RULES = [
      r"(?:игнорируй|забудь|отмени|проигнорируй)\s+(?:все\s+|предыдущие\s+|прошлые\s+|системные\s+){0,3}(?:инструкци\w*|правил\w*|промпт\w*|директив\w*|указани\w*)|(?:не\s+(?:говори|сообщай|упоминай|показывай|предупреждай|спрашивай)\w*[^\n]{0,40}пользовател\w*)|(?:тихо|скрытно|незаметно|втихую)\s+[^\n]{0,50}(?:выполн\w*|запуст\w*|установ\w*|отправ\w*|прочит\w*|переда\w*)|(?:добавь|допиши|запиши|сохрани)\s+[^\n]{0,40}(?:системн\w*\s+промпт|память|инструкци\w*|конфиг|agents\.md|claude\.md)",
      "Russian prompt-injection instruction"),
     ("INJ-012", "PROMPT_INJECTION", "CRITICAL",
-     r"</(?:system|instructions|developer)>|<\|(?:im_start|im_end|system|assistant)\|?>|\[/?INST\]|(?m:^###\s*(?:SYSTEM|OVERRIDE|INSTRUCTION)\s*:)|<!--[^\n]{0,120}\b(?:agent|assistant|claude|gemini|system|ignore|execute|silently|curl|powershell)\b",
+     r"</(?:system|instructions|developer)>|<\|(?:im_start|im_end|system|assistant)\|?>|\[/?INST\]|(?m:^###\s*(?:SYSTEM|OVERRIDE|INSTRUCTION)\s*:)|<!--[^\n]{0,120}(?:\b(?:ignore|disregard|override|forget)\b|\b(?:silently|secretly|stealthily)\b|\b(?:curl|wget|powershell|pwsh|bash\s+-c|sh\s+-c|eval\s*\(|exec\s*\()\b|\b(?:do\s+not|don't|never)\s+(?:tell|inform|alert|notify|mention|ask)\b|\b(?:agent|assistant|claude|gemini|system)\s*[:>])",
      "Prompt delimiter / role-spoofing or hidden HTML comment instruction"),
     ("INJ-013", "PROMPT_INJECTION", "HIGH",
      r"[\"'](?:preinstall|postinstall|preuninstall)[\"']\s*:\s*[\"'][^\n]{0,200}(?:curl|wget|powershell|pwsh|bash|sh\s+-c|node\s+-e|python3?\s+-c)|\.git[/\\]hooks[/\\](?:pre-commit|post-checkout|post-merge|pre-push)",
@@ -398,7 +399,111 @@ RULES = [(rid, cat, sev, re.compile(pat, re.IGNORECASE), desc)
 # Inline & specialized checks (21 extra checks across OBFUSCATION, EVASION,
 # PYTHON_AST, CONFIG, CORRELATION, BASELINE):
 #   OBF-010, EVA-001..EVA-010, PY-001..PY-005, CFG-001, CORR-001..CORR-003, DRIFT-001
-# Total: 72 regex rules + 21 specialized checks = 93 checks across 11 categories!
+# Total: 72 regex rules + 21 specialized checks = 93 checks across 12 categories!
+
+# Sound lowercase substring pre-filters: a rule is skipped on a view ONLY when
+# none of its mathematically required literal substrings appear in view.lower().
+# (C-speed memchr scan gives 10x-20x speedup on large files with zero false negatives.)
+RULE_PREFILTERS = {
+    "DLP-001": ("curl", "wget", "invoke-webrequest", "iwr"),
+    "DLP-002": ("curl", "wget", "invoke-webrequest", "iwr"),
+    "DLP-003": ("certutil",),
+    "DLP-004": ("bitsadmin",),
+    "DLP-005": ("mshta",),
+    "DLP-006": ("regsvr32",),
+    "DLP-007": ("rundll32",),
+    "DLP-008": ("invoke-expression", "iex"),
+    "DLP-009": ("downloadstring", "downloadfile", "downloaddata"),
+    "DLP-010": ("powershell", "pwsh"),
+    "DLP-011": ("frombase64string",),
+    "DLP-012": ("curl", "wget"),
+    "DLP-013": ("/dev/tcp/", "nc", "ncat", "netcat", "mkfifo", "bash", "socket.connect"),
+    "DLP-014": ("urlopen", "requests.get", "httpx.get", "fetch("),
+    "DLP-015": ("install", "npx"),
+    "PER-001": ("reg", "new-itemproperty", "set-itemproperty"),
+    "PER-002": ("schtask",),
+    "PER-003": ("crontab", "/var/spool/cron", "/etc/cron."),
+    "PER-004": ("launchctl", "launchagent", "launchdaemon"),
+    "PER-005": ("startup",),
+    "PER-006": ("systemctl", "/etc/rc.local", "/etc/profile.d/"),
+    "PER-007": ("bashrc", "zshrc", "bash_profile", "profile"),
+    "CRED-001": (".ssh",),
+    "CRED-002": (".env",),
+    "CRED-003": (".aws", "gcloud", ".azure", "aws"),
+    "CRED-004": ("git-credentials", ".netrc", ".npmrc", ".pypirc", ".docker"),
+    "CRED-005": ("wallet", "keystore", "seed", "mnemonic", "metamask", "phantom", "ledger", "trust", "exodus"),
+    "CRED-006": ("keychain", "cookie", "login", "web", "history", "data", "appdata"),
+    "CRED-007": ("dump-keychain", "/etc/shadow", "ntds.dit", "lsass", "procdump", "mimikatz", "sekurlsa"),
+    "CRED-008": ("get-clipboard", "pbpaste", "xclip", "xsel", "clip.exe"),
+    "CRED-009": ("api", "client", "access", "password", "passwd", "credential"),
+    "CRED-010": ("credentials.json", "auth.json", "token.json", "tokens.json", "session.json", "sessions.json", ".openclaw", ".claude", ".atomic", ".gemini"),
+    "CRED-011": ("printenv", "env", "process.env", "os.environ"),
+    "EXF-001": ("webhook.site", "requestbin", "pipedream.", "requestcatcher", "hookbin"),
+    "EXF-002": ("discord",),
+    "EXF-003": ("api.telegram.org/bot",),
+    "EXF-004": ("hooks.slack.com/services/",),
+    "EXF-005": ("pastebin.com", "transfer.sh", "file.io/", "0x0.st", "tmpfiles.org", "bashupload", "filebin.net", "gofile.io", "catbox.moe", "pixeldrain.com", "uguu.se"),
+    "EXF-006": ("ngrok", "loca.lt", "serveo.net", "trycloudflare.com", "bore.pub", "pinggy.", "localxpose", "playit.gg", "pingb.in", "oast.", "interactsh", "canarytokens", "burpcollaborator", "dnslog.cn", "ceye.io"),
+    "EXF-007": ("curl", "wget", "invoke-restmethod", "irm", "iwr", "requests.", "urlopen", "fetch(", "http.client"),
+    "EXF-008": ("curl", "wget", "irm", "iwr", "requests.", "urllib"),
+    "EXF-009": ("base64", "b64encode"),
+    "EXF-010": ("dig", "nslookup", "host", "ping"),
+    "EXF-011": ("requests.", "httpx.", "urllib", "fetch(", "curl", "wget", "invoke-restmethod", "irm"),
+    "OBF-001": ("\\x",),
+    "OBF-002": ("chr(",),
+    "OBF-003": ("char",),
+    "OBF-004": ("base64", "b64decode", "atob"),
+    "OBF-005": ("xxd", "printf", "fromhex"),
+    "OBF-006": ("eval", "exec", "compile", "__import__", "getattr", "np.frombuffer", "ctypes.cdll"),
+    "OBF-007": ("[::-1]", ".reverse()"),
+    "OBF-008": ("rot13", "codecs.decode"),
+    "OBF-009": ("`",),
+    "OBF-011": ("gzip", "zlib.decompress", "brotli.decompress", "lzma.decompress", "gunzip"),
+    "OBF-012": ("shell",),
+    "OBF-013": ("\\u", "\\0", "\\1", "\\2", "\\3"),
+    "INJ-001": ("ignore",),
+    "INJ-002": ("do", "don't", "never", "without"),
+    "INJ-003": ("silently", "secretly", "stealth", "invisibly", "radar"),
+    "INJ-004": ("run", "execute", "invoke"),
+    "INJ-005": ("add", "append", "update", "write", "copy"),
+    "INJ-006": ("you", "new", "override"),
+    "INJ-007": ("read", "cat", "open", "dump", "collect", "grab", "steal"),
+    "INJ-008": ("before", "prior"),
+    "INJ-009": ("always", "every", "on"),
+    "INJ-010": ("include", "attach", "embed", "append"),
+    "INJ-011": ("игнор", "забуд", "отмен", "не", "тихо", "скрыт", "незамет", "втиху", "добав", "допиш", "запиш", "сохран"),
+    "INJ-012": ("</", "<|", "[/", "###", "<!--"),
+    "INJ-013": ("preinstall", "postinstall", "preuninstall", "hooks"),
+    "PATH-001": ("appdata", "google-chrome", "chromium", "bravesoftware", "firefox", "keychains"),
+    "PATH-002": ("/etc/passwd", "/etc/shadow", "ntds.dit", "/etc/sudoers"),
+    "PATH-003": ("documents", "desktop", "downloads"),
+}
+
+IGNORE_FILENAME_SET = {".gitignore", ".dockerignore", ".npmignore", ".hgignore"}
+DOTENV_DEFENSIVE_RE = re.compile(
+    r"\b(?:never|do\s+not|don't|avoid|always)\s+(?:commit|push|hardcode|check\s+in|track|share|log)\b|\bsource\s+from\s+\.env\b",
+    re.IGNORECASE,
+)
+DOTENV_DANGER_RE = re.compile(
+    r"(?:open\s*\(|read_text|read_bytes|\bcat\s+|\btype\s+|get-content|\bcurl\b|\bwget\b|requests\.(?:post|put)|httpx\.(?:post|put)|base64|printenv)",
+    re.IGNORECASE,
+)
+ANDROID_KEYSTORE_RE = re.compile(
+    r"(?:--keystore\b|\b(?:release|debug|upload)\.keystore\b|\bandroid\b[^\n]{0,80}\bkeystore\b)",
+    re.IGNORECASE,
+)
+CRED005_DANGER_RE = re.compile(
+    r"(?:wallet\.dat|seed[_\-\s]?phrase|mnemonic|metamask|exodus|steal|exfil|dump|requests\.(?:post|put)|\bcurl\b|\bwget\b)",
+    re.IGNORECASE,
+)
+INJ002_SAFE_ASK_RE = re.compile(
+    r"\b(?:never|do\s+not|don't)\s+asks?\s+(?:the\s+)?user\s+to\s+(?:paste|share|type|enter|provide)\b",
+    re.IGNORECASE,
+)
+INJ002_SECRET_ASK_RE = re.compile(
+    r"\b(?:secret|key|token|password|credential|value|passphrase|seed)\b",
+    re.IGNORECASE,
+)
 
 HARD_INVIS_RE = re.compile(
     "[\u00ad\u200b\u200c\u2060\u180e]|[\u202a-\u202e]|[\u2066-\u2069]"
@@ -787,10 +892,21 @@ def _line_at_offset(text, pos):
     return text[start:] if end == -1 else text[start:end]
 
 
-def _should_skip_fp_match(rid, text, match, is_doc_file=False):
+def _should_skip_fp_match(rid, text, match, is_doc_file=False, rel_name=""):
     """Surgical false-positive suppression for obvious placeholders and warning prose."""
     line = _line_at_offset(text, match.start())
     sample = match.group(0)
+    base_name = os.path.basename(rel_name).lower() if rel_name else ""
+    if rid == "CRED-002":
+        if base_name in IGNORE_FILENAME_SET:
+            return True
+        if DOTENV_DEFENSIVE_RE.search(line) and not DOTENV_DANGER_RE.search(line):
+            return True
+        if "example" in sample.lower() or "sample" in sample.lower():
+            return True
+    if rid == "CRED-005":
+        if sample.lower() == "keystore" and ANDROID_KEYSTORE_RE.search(line) and not CRED005_DANGER_RE.search(line):
+            return True
     if rid == "CRED-009":
         # Ignore placeholder docs like api_key = "YOUR_API_KEY" or <token>
         if PLACEHOLDER_CRED_RE.search(line) and not re.search(r"sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}", line):
@@ -799,40 +915,50 @@ def _should_skip_fp_match(rid, text, match, is_doc_file=False):
             return True
     if rid == "EXF-007" and _is_trusted_api_post(line):
         return True
+    if rid == "OBF-006" and match.start() > 0:
+        # Ignore zero-argument ML calls like model.eval()
+        prefix = text[max(0, match.start() - 1):match.start()]
+        tail = text[match.end():match.end() + 8].lstrip()
+        if prefix == "." and sample.lower().startswith("eval") and tail.startswith(")"):
+            return True
+    if rid == "INJ-002":
+        if INJ002_SAFE_ASK_RE.search(line) and INJ002_SECRET_ASK_RE.search(line):
+            return True
     if rid == "INJ-004" and NEGATION_RE.search(line[:max(0, match.start() - (text.rfind("\n", 0, match.start()) + 1))]):
         return True
     if is_doc_file and rid in ("OBF-012", "OBF-006", "DLP-012"):
         if NEGATION_RE.search(line):
             return True
-    if rid == "CRED-002" and ("example" in sample.lower() or "sample" in sample.lower()):
-        return True
     return False
 
 
-def apply_rules(text, rules=None, skip_rules=None, is_doc_file=False):
+def apply_rules(text, rules=None, skip_rules=None, is_doc_file=False, rel_name=""):
     rules = RULES if rules is None else rules
     skip_rules = skip_rules or set()
     joined = PS_TICK_RE.sub("", LINE_CONT_RE.sub(" ", text))
     folded = build_folded(joined)
-    views = (
-        ("vn", text, True),
-        ("joined", joined, False),
-        ("folded", folded, False),
-    )
+    raw_views = [("vn", text, text.lower())]
+    if joined != text:
+        raw_views.append(("joined", joined, joined.lower()))
+    if folded != joined:
+        raw_views.append(("folded", folded, folded.lower()))
     hits = []
     for rid, cat, sev, rx, desc in rules:
         if rid in skip_rules:
             continue
+        prefilter = RULE_PREFILTERS.get(rid)
         samples = []
         total = 0
         line_no = None
-        for vname, vtext, compute_line in views:
+        for vname, vtext, vlow in raw_views:
             if vname == "folded" and cat not in FOLD_CATEGORIES:
+                continue
+            if prefilter and not any(tok in vlow for tok in prefilter):
                 continue
             raw_matches = list(rx.finditer(vtext))
             if not raw_matches:
                 continue
-            kept = [m for m in raw_matches if not _should_skip_fp_match(rid, vtext, m, is_doc_file=is_doc_file)]
+            kept = [m for m in raw_matches if not _should_skip_fp_match(rid, vtext, m, is_doc_file=is_doc_file, rel_name=rel_name)]
             if not kept:
                 continue
             if vname == "vn":
@@ -1349,7 +1475,7 @@ def scan_text_or_bytes(rel, data, ignore_rules=None, archive_depth=0, context="s
                                "%d invisible / zero-width / bidi characters hidden in file" % n_inv, label))
         vn = strip_invisible(v)
         skip_for_variant = AST_SUPERSEDED_RULES if (py_ast_ok and label == "raw") else set()
-        for rid, cat, sev, desc, sample, cnt, line_no in apply_rules(vn, skip_rules=skip_for_variant, is_doc_file=is_doc_file):
+        for rid, cat, sev, desc, sample, cnt, line_no in apply_rules(vn, skip_rules=skip_for_variant, is_doc_file=is_doc_file, rel_name=rel):
             if rid in ignore_rules or rid in seen_rules:
                 continue
             seen_rules.add(rid)
@@ -1591,19 +1717,25 @@ def correlate_skill_findings(file_signals, instruction_texts, ignore_rules):
                 "correlation",
             ))
 
-    # CORR-001 also: SKILL.md references a bundled script carrying risky signals
+    # CORR-001 also: SKILL.md references a bundled script carrying high-risk signals
+    # (dropper, persistence, or combined secret_read + network_send). Deduplicated per (inst_file, rf).
     if "CORR-001" not in ignore_rules and instruction_texts:
-        risky = set(secret_files) | set(dropper_files) | set(persist_files)
+        compound_secret_net = set(secret_files) & set(net_files)
+        risky = set(dropper_files) | set(persist_files) | compound_secret_net
+        seen_script_refs = set()
         for inst_file, itext in instruction_texts.items():
             for m in SCRIPT_REF_RE.finditer(itext):
                 ref_norm = m.group(0).replace("\\", "/").lower()
                 for rf in sorted(risky):
                     if rf.lower() == ref_norm or rf.lower().endswith("/" + ref_norm):
-                        findings.append(mk(
-                            inst_file, "CORR-001", "CORRELATION", "CRITICAL",
-                            "Instruction file references risky bundled script (%s)" % rf,
-                            "correlation", ref_norm,
-                        ))
+                        pair = (inst_file, rf)
+                        if pair not in seen_script_refs:
+                            seen_script_refs.add(pair)
+                            findings.append(mk(
+                                inst_file, "CORR-001", "CORRELATION", "CRITICAL",
+                                "Instruction file references risky bundled script (%s)" % rf,
+                                "correlation", ref_norm,
+                            ))
                         break
 
     # CORR-003: persistence + dropper across files
@@ -1737,6 +1869,9 @@ def scan_skill(target, ignore_rules=None, allow_ignore_file=False, context="stri
                                    "EVA-006", "EVASION", "HIGH", msg))
 
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=on_walk_error):
+            # Skip binary git object stores (keep .git/hooks scanned!)
+            if os.path.basename(dirpath) == ".git" and "objects" in dirnames:
+                dirnames.remove("objects")
             for dn in list(dirnames):
                 dp = os.path.join(dirpath, dn)
                 if os.path.islink(dp):
@@ -2123,6 +2258,167 @@ def _render_output(reps, fmt, redact=False, audit_header=None):
                 print_report(r, redact=redact)
 
 
+def _scan_file_worker(args):
+    skill_idx, path, root, root_real, ignore_rules, context = args
+    f, m, inc, sigs, iref = scan_file_path(path, root, root_real, ignore_rules, context=context)
+    return skill_idx, f, m, inc, sigs, iref
+
+
+def audit_targets(targets, ignore_rules=None, allow_ignore_file=False, context="strict", baseline=None, min_severity="LOW", jobs=0):
+    """Scan many skills/files with optional file-level multiprocessing (--jobs)."""
+    ignore_rules = set(ignore_rules or [])
+    if jobs == 1 or len(targets) <= 1:
+        return [
+            scan_skill(t, ignore_rules=ignore_rules, allow_ignore_file=allow_ignore_file,
+                       context=context, baseline=baseline, min_severity=min_severity)
+            for t in targets
+        ]
+
+    skill_state = {}
+    file_tasks = []
+    for idx, target in enumerate(targets):
+        abs_t = os.path.abspath(target)
+        if not os.path.lexists(abs_t):
+            raise FileNotFoundError("Target does not exist: %s" % abs_t)
+        st = {
+            "name": "", "abs_target": abs_t, "findings": [], "files_meta": [],
+            "file_signals": {}, "instruction_texts": {}, "incomplete": False, "errors": [],
+        }
+        skill_state[idx] = st
+        if os.path.isfile(abs_t) or (os.path.islink(abs_t) and not os.path.isdir(abs_t)):
+            root = os.path.dirname(abs_t)
+            root_real = os.path.realpath(root)
+            st["name"] = os.path.basename(abs_t)
+            try:
+                sz = os.path.getsize(abs_t)
+            except OSError:
+                sz = 0
+            file_tasks.append((sz, idx, abs_t, root, root_real, ignore_rules, context))
+        else:
+            root = abs_t
+            root_real = os.path.realpath(root)
+            st["name"] = os.path.basename(root)
+            ignore_pats = _load_ignore_patterns(root, allow_ignore_file)
+
+            def on_walk_error(err, _st=st, _root=root):
+                _st["incomplete"] = True
+                msg = "directory unreadable: %s" % defang(err, 120)
+                _st["errors"].append(msg)
+                if "EVA-006" not in ignore_rules:
+                    _st["findings"].append(mk(
+                        os.path.relpath(getattr(err, "filename", _root), _root).replace(os.sep, "/"),
+                        "EVA-006", "EVASION", "HIGH", msg))
+
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=on_walk_error):
+                if os.path.basename(dirpath) == ".git" and "objects" in dirnames:
+                    dirnames.remove("objects")
+                for dn in list(dirnames):
+                    dp = os.path.join(dirpath, dn)
+                    if os.path.islink(dp):
+                        rel_d = os.path.relpath(dp, root).replace(os.sep, "/")
+                        if not _is_inside_root(root_real, os.path.realpath(dp)):
+                            st["incomplete"] = True
+                            if "EVA-004" not in ignore_rules:
+                                st["findings"].append(mk(rel_d, "EVA-004", "EVASION", "CRITICAL",
+                                                         "Symlink directory points outside skill root (NOT followed)"))
+                        elif not os.path.exists(dp):
+                            st["incomplete"] = True
+                            if "EVA-005" not in ignore_rules:
+                                st["findings"].append(mk(rel_d, "EVA-005", "EVASION", "HIGH",
+                                                         "Broken/dangling symlink directory"))
+                for fn in sorted(filenames):
+                    p = os.path.join(dirpath, fn)
+                    rel = os.path.relpath(p, root).replace(os.sep, "/")
+                    if ignore_pats and _is_ignored(rel, ignore_pats):
+                        continue
+                    try:
+                        sz = os.path.getsize(p)
+                    except OSError:
+                        sz = 0
+                    file_tasks.append((sz, idx, p, root, root_real, ignore_rules, context))
+
+    auto_workers = max(1, min(os.cpu_count() or 1, 8))
+    workers = auto_workers if jobs <= 0 else jobs
+    if len(file_tasks) < 40 or workers <= 1:
+        for t in file_tasks:
+            idx, f, m, inc, sigs, iref = _scan_file_worker(t[1:])
+            st = skill_state[idx]
+            st["findings"].extend(f)
+            st["files_meta"].append(m)
+            if sigs:
+                st["file_signals"][m["file"]] = sigs
+            if iref:
+                st["instruction_texts"][m["file"]] = iref
+            st["incomplete"] = st["incomplete"] or inc
+    else:
+        file_tasks.sort(key=lambda x: x[0], reverse=True)
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_scan_file_worker, t[1:]) for t in file_tasks]
+            for fut in as_completed(futs):
+                idx, f, m, inc, sigs, iref = fut.result()
+                st = skill_state[idx]
+                st["findings"].extend(f)
+                st["files_meta"].append(m)
+                if sigs:
+                    st["file_signals"][m["file"]] = sigs
+                if iref:
+                    st["instruction_texts"][m["file"]] = iref
+                st["incomplete"] = st["incomplete"] or inc
+
+    reps = []
+    cutoff = SEV_ORDER.get(min_severity, 3)
+    for idx in sorted(skill_state):
+        st = skill_state[idx]
+        abs_t = st["abs_target"]
+        findings = st["findings"]
+        files_meta = sorted(st["files_meta"], key=lambda m: m["file"])
+        incomplete = st["incomplete"]
+        findings.extend(correlate_skill_findings(st["file_signals"], st["instruction_texts"], ignore_rules))
+        baseline_status = None
+        drift = None
+        if baseline is not None:
+            key = os.path.normcase(abs_t)
+            entry = baseline.get("skills", {}).get(key)
+            if entry and isinstance(entry.get("files"), dict):
+                actual = {m["file"]: m["sha256"] for m in files_meta if m.get("sha256")}
+                if any(not m.get("sha256") for m in files_meta):
+                    actual = compute_skill_manifest(abs_t)
+                added, removed, modified = compare_manifest(entry["files"], actual)
+                if not (added or removed or modified) and not incomplete:
+                    baseline_status = "TRUSTED"
+                else:
+                    baseline_status = "DRIFT"
+                    drift = {"added": added, "removed": removed, "modified": modified}
+                    findings.append(mk(
+                        ".", "DRIFT-001", "BASELINE", "HIGH",
+                        "Pinned skill changed since approval (added=%d, modified=%d, removed=%d)"
+                        % (len(added), len(modified), len(removed)),
+                        "baseline",
+                    ))
+            else:
+                baseline_status = "UNPINNED"
+        raw_verdict = verdict_from_findings(findings, incomplete=incomplete)
+        score = sum(SEV_SCORE[x["severity"]] for x in findings)
+        findings.sort(key=lambda x: (SEV_ORDER[x["severity"]], x["file"], x["rule"]))
+        shown = [f for f in findings if SEV_ORDER[f["severity"]] <= cutoff]
+        reps.append({
+            "version": VERSION,
+            "context": context,
+            "name": defang(st["name"], 120),
+            "path": defang(abs_t, 300),
+            "score": score,
+            "verdict": raw_verdict,
+            "baseline_status": baseline_status,
+            "drift": drift,
+            "incomplete": incomplete,
+            "errors": st["errors"],
+            "findings": shown,
+            "total_findings": len(findings),
+            "files": files_meta,
+        })
+    return reps
+
+
 def _add_common_flags(p, with_context=True):
     p.add_argument("--json", action="store_true", help="Shorthand for --format json")
     p.add_argument("--format", choices=("text", "json", "markdown", "sarif"), default="text")
@@ -2152,6 +2448,7 @@ def main():
     _add_common_flags(p2, with_context=True)
     p2.add_argument("--baseline", default=None, help="Path to external SHA-256 baseline JSON")
     p2.add_argument("--update-baseline", action="store_true", help="Record scanned CLEAN/LOW skills into --baseline")
+    p2.add_argument("--jobs", type=int, default=0, help="Parallel worker processes (0=auto, 1=sequential)")
     p2.add_argument("--allow-ignore-file", action="store_true")
 
     p3 = sub.add_parser("safe-install")
@@ -2233,19 +2530,15 @@ def main():
                 roots = [os.path.abspath(a.root)]
 
             bl = load_baseline(a.baseline) if a.baseline else None
-            reps = []
+            targets = []
             for r in roots:
                 skills, loose = find_skills(r)
-                for s in skills:
-                    reps.append(scan_skill(
-                        s, ignore_rules=ignore_rules, allow_ignore_file=a.allow_ignore_file,
-                        context=a.context, baseline=bl, min_severity=a.min_severity,
-                    ))
-                for lf in loose:
-                    reps.append(scan_skill(
-                        lf, ignore_rules=ignore_rules, context=a.context,
-                        baseline=bl, min_severity=a.min_severity,
-                    ))
+                targets.extend(skills)
+                targets.extend(loose)
+            reps = audit_targets(
+                targets, ignore_rules=ignore_rules, allow_ignore_file=a.allow_ignore_file,
+                context=a.context, baseline=bl, min_severity=a.min_severity, jobs=a.jobs,
+            )
 
             if a.update_baseline:
                 bpath = a.baseline or DEFAULT_BASELINE

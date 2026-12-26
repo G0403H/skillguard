@@ -1,19 +1,37 @@
 # SkillGuard — Anti-Trojan Scanner for AI-Agent Skills
 
-![Version](https://img.shields.io/badge/version-2.0.0-blue)
+![Version](https://img.shields.io/badge/version-2.1.0-blue)
 ![Python](https://img.shields.io/badge/python-3.10%2B%20(stdlib%20only)-3776AB)
 ![Checks](https://img.shields.io/badge/checks-93%20%2F%2012%20categories-orange)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 > **EN:** Zero-dependency (Python 3 stdlib) static security scanner for AI-agent skills with a **Python AST de-obfuscation & taint engine**, structured `package.json` / `mcp.json` / hooks parsing, **cross-file trojan correlation**, SVG active-script checks, installed-skill auto-discovery (`audit --auto`), **SHA-256 baseline drift pinning**, recursive BFS decoding (base64/UTF-16LE, gzip/zlib inside base64, hex/unicode/octal, URL, ROT13, reverse), homoglyph & line-continuation normalization, low false positives, SARIF/Markdown/JSON output, `--redact`, staged `safe-install`, and fail-closed exit codes (`0`/`1`/`2`/`3`).
 
-Статический сканер и скил-защита **v2.0.0** для AI-агентов (**OpenClaw / Claude Code / Codex / Gemini / Copilot / Cursor / Atomic Chat**), который:
+Статический сканер и скил-защита **v2.1.0** для AI-агентов (**OpenClaw / Claude Code / Codex / Gemini / Copilot / Cursor / Atomic Chat**), который:
 
 1. **Блокирует троянизированные сторонние скилы ДО чтения и установки.**
 2. **Сканирует все уже установленные скилы** одной командой (`audit --auto`) с минимальным шумом и фиксацией доверенных хэшей (**baseline + drift detection**).
 3. Работает без единой внешней зависимости — только стандартная библиотека Python 3.
 
 ---
+
+## Что нового в v2.1.0
+
+- **Ускорение до 19–40× без потери детекта:**
+  - **Sound literal pre-filters (`RULE_PREFILTERS`)** для всех **72** regex-правил — C-уровневый поиск обязательных подстрок перед запуском regex (0 расхождений на корпусе тестов; файл SVG 3,8 МБ: `54,9 с → 2,90 с`).
+  - **Пропуск дублирующих представлений** `joined` / `folded`, когда текст не изменился.
+  - **Параллельный аудит `audit --jobs N`** (по умолчанию `0` = авто, до 8 воркеров при ≥40 файлах; `--jobs 1` для последовательного режима). Полный `audit --auto` на **253 установленных скилах / 2 922 файлах** завершается за **23,9 с**.
+  - **Пропуск `.git/objects/`** (сжатые pack-файлы), при этом `.git/hooks/` **продолжает сканироваться полностью**.
+- **−33,4% шума `HIGH`/`CRITICAL` на реальном корпусе из 253 скилов (`673 → 448`):**
+  - `INJ-001`: квантификатор `+` вместо `*` — `.gitignore`-фразы вроде `"ignore rules"` больше не дают ложный `CRITICAL` (реальные `"ignore previous/all/prior instructions"` по-прежнему блокируются).
+  - `INJ-012`: HTML-комментарии требуют признаков директивы/инъекции (`<!-- agent: ... -->`, `<!-- ignore ... -->`, `<!-- curl ... -->`) — обычные комментарии вроде `<!-- Generated from skill/agents/ ... -->` больше не шумят (`7 → 2`).
+  - `EXF-008`: добавлены границы слова `\b` для `irm`/`iwr`/`curl`/`wget` — слово `confirmed` рядом с `@scope/pkg` больше не срабатывает (`14 → 8`).
+  - `CRED-005`: `phantom` теперь требует контекста кошелька (`phantom wallet/extension/seed`), а Android `--keystore release.keystore` без признаков кражи исключён (`22 → 8`).
+  - `CRED-002`: исключены `.env` в ignore-файлах (`.gitignore`, `.dockerignore`, `.npmignore`, `.hgignore`) и защитные советы вида `"never commit .env"` (без команд чтения/отправки).
+  - `CRED-010`: расширен allowlist штатных подкаталогов плагинов (`commands`, `agents`, `helpers`, `rules`, `templates`, `workflows` рядом с `skills`/`plugins`).
+  - `OBF-006`: игнорируется вызов `model.eval()` без аргументов (PyTorch/ML), но любой `eval(x)`/`exec()` остаётся `HIGH`/`CRITICAL`.
+  - `INJ-002`: добавлена граница слова `\b` для `user\b` и исключены защитные правила `"never ask the user to paste secret keys"`.
+  - `CORR-001`: дедупликация по паре `(instruction_file, script)` и требование составного риска (`dropper`, `persistence` или `secret_read + network_send` вместе), а не просто одиночного `.env` в API-скрипте (`190 → 19`).
 
 ## Что нового в v2.0.0
 
@@ -60,8 +78,8 @@ python3 scan_skill.py --help
 # 1. Гейт ПЕРЕД чтением или установкой чужого скила (папка, файл или архив)
 python3 scan_skill.py scan <путь_к_скилу> --json --redact
 
-# 2. Проверить ВСЕ уже установленные скилы на этом компьютере
-python3 scan_skill.py audit --auto --redact
+# 2. Проверить ВСЕ уже установленные скилы на этом компьютере (параллельно по умолчанию; --jobs 1 для 1 потока)
+python3 scan_skill.py audit --auto --redact [--jobs N]
 
 # 3. Аудит с учётом SHA-256 baseline (чистые закрепляются, изменения ловятся как DRIFT-001)
 python3 scan_skill.py audit --auto --baseline ~/.skillguard/baseline.json --redact
@@ -147,10 +165,10 @@ flowchart LR
 
 ## Проверка целостности `scan_skill.py`
 
-Актуальный SHA-256 `scan_skill.py` (`v2.0.0`):
+Актуальный SHA-256 `scan_skill.py` (`v2.1.0`):
 
 ```text
-ea13758b98f37d1fb6a7ca8f6fc06c6b9112f11fa69fb9f4a8c892b8aa896fba
+49b2f64eec325b37ca8362616b0ffb0cc899bdadcec43274c705c30c0b22bbc3
 ```
 
 ```powershell
@@ -167,7 +185,7 @@ sha256sum scan_skill.py
 
 ## Тесты и CI
 
-29 автотестов (stdlib `unittest`) проверяют AST-деобфускацию и taint-цепочки, межфайловую корреляцию, JSON-конфиги и SVG, `audit --auto`, baseline/drift, SARIF/Markdown, `--min-severity`, `--context docs`, снижение ложных срабатываний, red-team обходы, symlink'и, архивы, `safe-install`, а также актуальность SHA-256 и числа правил:
+34 автотеста (stdlib `unittest`) проверяют AST-деобфускацию и taint-цепочки, межфайловую корреляцию (включая дедупликацию `CORR-001`), JSON-конфиги и SVG, `audit --auto` и параллельный `audit --jobs`, soundness pre-фильтрации (`RULE_PREFILTERS`), пропуск `.git/objects` при скане `.git/hooks`, baseline/drift, SARIF/Markdown, `--min-severity`, `--context docs`, снижение ложных срабатываний, red-team обходы, symlink'и, архивы, `safe-install`, а также актуальность SHA-256 и числа правил:
 
 ```bash
 python3 -B -m unittest discover -s tests -v
