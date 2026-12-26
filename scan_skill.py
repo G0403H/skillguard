@@ -928,9 +928,32 @@ def scan_archive_bytes(rel, data, ignore_rules, archive_depth):
     return findings, False
 
 
+def _realpath_norm(p):
+    """Expand symlinks, Windows 8.3 short names, and \\\\?\\ prefix even for missing leaves."""
+    rp = os.path.realpath(p)
+    if rp.startswith("\\\\?\\"):
+        rp = rp[4:]
+    tail = []
+    cur = rp
+    while cur and not os.path.exists(cur):
+        parent, base = os.path.split(cur)
+        if parent == cur:
+            break
+        tail.append(base)
+        cur = parent
+    if cur and os.path.exists(cur):
+        base_real = os.path.realpath(cur)
+        if base_real.startswith("\\\\?\\"):
+            base_real = base_real[4:]
+        rp = os.path.join(base_real, *reversed(tail)) if tail else base_real
+    return os.path.normcase(os.path.normpath(rp))
+
+
 def _is_inside_root(root_real, target_real):
     try:
-        return os.path.commonpath([os.path.normcase(root_real), os.path.normcase(target_real)]) == os.path.normcase(root_real)
+        r_norm = _realpath_norm(root_real)
+        t_norm = _realpath_norm(target_real)
+        return os.path.commonpath([r_norm, t_norm]) == r_norm
     except ValueError:
         return False
 

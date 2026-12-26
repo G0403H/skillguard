@@ -1,7 +1,7 @@
 # SkillGuard — Anti-Trojan Scanner for AI-Agent Skills
 
 ![Version](https://img.shields.io/badge/version-1.1.0-blue)
-![Python](https://img.shields.io/badge/python-3.9%2B%20(stdlib%20only)-3776AB)
+![Python](https://img.shields.io/badge/python-3.10%2B%20(stdlib%20only)-3776AB)
 ![Checks](https://img.shields.io/badge/checks-82%20%2F%208%20categories-orange)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -171,7 +171,7 @@ flowchart LR
 Актуальный SHA-256 `scan_skill.py` (`v1.1.0`):
 
 ```text
-e3174eb288eae29d7fb76074cae5d315da681e44c464bd6e9973f5dde4e8af52
+6a39b9cd899edba5e792a56eff2f3dae5198548f003365550400fd3bb11d92d2
 ```
 
 ```powershell
@@ -194,7 +194,7 @@ sha256sum scan_skill.py
 python3 -B -m unittest discover -s tests -v
 ```
 
-GitHub Actions workflow [ci.yml](.github/workflows/ci.yml) автоматически гоняет тесты на Linux (Python 3.9 / 3.11 / 3.13) и Windows (Python 3.13).
+GitHub Actions workflow [ci.yml](.github/workflows/ci.yml) автоматически гоняет тесты на Linux (Python 3.10 / 3.12 / 3.13) и Windows (Python 3.13).
 
 ## Структура репозитория
 
