@@ -1,43 +1,65 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""SkillGuard v1.1.0 - Anti-Trojan scanner for AI-agent skills.
+"""SkillGuard v2.0.0 - Anti-Trojan scanner for AI-agent skills.
 
-Static, decode-aware scanner (stdlib only) that inspects third-party skills
-BEFORE installation and audits already-installed ones for:
+Static, AST-aware, decode-aware, cross-file security scanner (Python 3 stdlib
+only) built to catch trojanized third-party AI-agent skills BEFORE reading,
+copying, or installing them — AND to audit already-installed skills with
+supply-chain hash-pinning (baseline drift detection) and low false positives.
 
-  * prompt-injection payloads aimed at the AI agent (EN + RU + delimiters)
-  * shell/PowerShell download-and-execute one-liners, LOLBINs, reverse shells
-  * persistence (registry Run keys, cron, launchd, systemd, rc-files, hooks)
-  * credential / cookie / wallet / SSH-key / cloud-key / env-var access
-  * network exfiltration (webhooks, tunnels, pastebins, DNS, uploads/POSTs)
-  * obfuscation & evasion (base64 incl. UTF-16LE, gzip/zlib inside base64,
-    hex/unicode/octal escapes, URL/ROT13/reverse layers, invisible/bidi chars,
-    homoglyphs, line continuations, symlink escapes, archives, ANSI spoofing)
+Capabilities:
+  * Prompt-injection detection (EN + RU + delimiter/role-spoofing + hidden HTML)
+  * Python AST analyzer: import-alias tracking, constant folding & string
+    de-obfuscation ("cu"+"rl", "".join, chr, bytes, [::-1], rot13, b64decode),
+    intra-procedural taint tracking (b64/hex/env/file-read -> exec/POST/shell),
+    setup.py cmdclass hooks, and zero comment/docstring false positives
+  * Structured JSON parsers for package.json (lifecycle scripts), mcp.json,
+    and agent settings/hooks configs; active SVG script/event-handler checks
+  * Cross-file correlation: SKILL.md -> risky script execution, split
+    secret-read + network-exfil across files, persistence + dropper combos
+  * Recursive BFS decoder (depth 4): base64 (incl. MIME-wrapped & PowerShell
+    UTF-16LE), gzip/zlib inside base64/hex, hex/fromhex, unicode/octal escapes,
+    URL/double-URL, ROT13, reverse (separate budget), plus homoglyphs and
+    shell/PowerShell line-continuation joining
+  * Safe in-memory archive inspection (.zip/.whl/.jar/.egg/.tar*) with zip-slip
+    and zip-bomb caps; symlink safety (Windows 8.3 & \\\\?\\ normalized)
+  * Installed-skills scanner (`audit --auto`) across OpenClaw, Claude Code,
+    Agents, Gemini, Codex, Copilot, Cursor, Atomic roots
+  * External SHA-256 baseline (`baseline add|list|remove|check` & `--baseline`)
+    for zero-noise re-audits and immediate byte-level drift detection
+  * Output formats: text, json, markdown, sarif (2.1.0), plus --redact,
+    --min-severity, ANSI defanging, and fail-closed exit codes
 
 Exit codes (fail-closed):
-  0 = CLEAN
+  0 = CLEAN (or all skills unchanged/trusted against --baseline)
   1 = LOW or MEDIUM (manual review required)
-  2 = HIGH or CRITICAL (do NOT install)
-  3 = operational error or incomplete scan (do NOT install)
+  2 = HIGH or CRITICAL (do NOT install; block)
+  3 = operational error or incomplete scan (do NOT install; block)
 
 Usage:
-  python3 scan_skill.py scan <skill_dir_or_file> [--json] [--redact]
-      [--context strict|docs] [--quarantine] [--qdir DIR]
-      [--ignore-rule ID ...] [--allow-ignore-file]
-  python3 scan_skill.py audit <skills_root> [--json] [--redact]
-      [--context strict|docs] [--ignore-rule ID ...] [--allow-ignore-file]
+  python3 scan_skill.py scan <dir_or_file> [--format text|json|markdown|sarif]
+      [--json] [--redact] [--context strict|docs] [--min-severity LVL]
+      [--baseline FILE] [--quarantine] [--qdir DIR] [--ignore-rule ID ...]
+      [--allow-ignore-file]
+  python3 scan_skill.py audit [<skills_root> | --auto] [--format ...]
+      [--json] [--redact] [--context strict|docs] [--baseline FILE]
+      [--update-baseline] [--min-severity LVL] [--ignore-rule ID ...]
   python3 scan_skill.py safe-install <src_skill> <dest_dir> [--qdir DIR]
       [--force] [--json] [--redact] [--ignore-rule ID ...]
+  python3 scan_skill.py baseline {add,list,remove,check} [target] [--baseline FILE]
 """
 
 import argparse
+import ast
 import base64
 import binascii
 import codecs
 import fnmatch
 import gzip
+import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -45,12 +67,13 @@ import sys
 import tarfile
 import tempfile
 import time
+import tokenize
 import unicodedata
 import urllib.parse
 import zipfile
 from collections import deque
 
-VERSION = "1.1.0"
+VERSION = "2.0.0"
 MAX_FILE_SIZE = 5 * 1024 * 1024
 MAX_DECOMPRESSED = 1 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 10 * 1024 * 1024
@@ -61,31 +84,39 @@ MAX_REV_CANDIDATES = 64
 MAX_DEPTH = 4
 LONG_LINE = 4000
 MAX_SAMPLES_PER_RULE = 3
+DEFAULT_BASELINE = os.path.join(os.path.expanduser("~"), ".skillguard", "baseline.json")
 
 SEV_SCORE = {"LOW": 1, "MEDIUM": 3, "HIGH": 6, "CRITICAL": 10}
 SEV_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
 
-# Exit codes
 EXIT_CLEAN = 0
 EXIT_REVIEW = 1
 EXIT_BLOCK = 2
 EXIT_ERROR = 3
 
 # Rules where homoglyph-folded Latin text is also scanned (safe on normal RU prose)
-FOLD_CATEGORIES = {"DOWNLOAD_EXECUTE", "PERSISTENCE", "CREDENTIALS", "EXFILTRATION", "PROMPT_INJECTION", "SENSITIVE_PATHS"}
+FOLD_CATEGORIES = {
+    "DOWNLOAD_EXECUTE",
+    "PERSISTENCE",
+    "CREDENTIALS",
+    "EXFILTRATION",
+    "PROMPT_INJECTION",
+    "SENSITIVE_PATHS",
+}
 
-# Opt-in --context docs downgrade policy: ONLY non-injection, non-command,
-# raw-variant MEDIUM keyword/reference mentions inside purely reference docs.
-# PROMPT_INJECTION, DOWNLOAD_EXECUTE, PERSISTENCE, EVASION, credentials theft,
-# active exfiltration, hidden chars, and decoded layers ALWAYS remain strict.
+# Rules checked by Python AST (and EXF-011 on comment/docstring-stripped code)
+AST_SUPERSEDED_RULES = {"OBF-006", "OBF-012", "CRED-011", "EXF-011"}
+
+# Opt-in --context docs downgrade policy: ONLY raw-variant MEDIUM non-injection,
+# non-executable-command keyword/reference mentions inside purely reference docs.
 DOC_DOWNGRADE_RULES = {
-    "CRED-009",  # generic secret keywords (password, api_key, ...)
-    "EXF-007",   # generic HTTP POST/upload snippet without secret/file context
-    "OBF-007",   # reversal syntax mentioned in docs
-    "OBF-008",   # rot13 / codecs.decode mentioned in docs
-    "OBF-011",   # compression call mentioned in docs
-    "OBF-012",   # shell=True warning/docs mention
-    "PATH-003",  # sensitive-looking user folder example
+    "CRED-009",
+    "EXF-007",
+    "OBF-007",
+    "OBF-008",
+    "OBF-011",
+    "OBF-012",
+    "PATH-003",
 }
 AGENT_INSTRUCTION_FILES = {
     "skill.md", "agents.md", "claude.md", "gemini.md", "soul.md",
@@ -96,6 +127,34 @@ REFERENCE_DOC_STEMS = (
     "release_notes", "notes", "architecture", "usage", "faq",
 )
 REFERENCE_DOC_DIRS = {"docs", "doc", "references", "reference"}
+
+# Common installed-skill directories for `audit --auto`
+AUTO_SKILL_ROOTS = [
+    ("~/.openclaw/skills", "openclaw"),
+    ("~/.claude/skills", "claude"),
+    ("~/.agents/skills", "agents"),
+    ("~/.gemini/config/skills", "gemini-skills"),
+    ("~/.gemini/config/plugins", "gemini-plugins"),
+    ("~/.codex/skills", "codex"),
+    ("~/.copilot/skills", "copilot"),
+    ("~/.cursor/skills", "cursor"),
+    ("~/.atomic/skills", "atomic"),
+]
+
+# Known API hosts excluded from generic single-key Bearer header EXF-011 noise
+TRUSTED_API_HOSTS = (
+    "api.openai.com",
+    "api.anthropic.com",
+    "generativelanguage.googleapis.com",
+    "api.github.com",
+    "slack.com",
+    "api.stripe.com",
+    "api.notion.com",
+    "api.linear.app",
+    "api.cloudflare.com",
+    "api.vercel.com",
+    "discord.com/api/v",
+)
 
 # (id, category, severity, regex, description)
 RULES = [
@@ -197,8 +256,9 @@ RULES = [
     ("CRED-009", "CREDENTIALS", "MEDIUM",
      r"(?:api[_\-]?key|client[_\-]?secret|access[_\-]?token|password|passwd|credential)",
      "Secrets-related keyword"),
+    # Exclude normal install paths like ~/.claude/skills/my-skill or ~/.openclaw/skills/foo
     ("CRED-010", "CREDENTIALS", "CRITICAL",
-     r"credentials\.json|auth\.json|tokens?\.json|sessions?\.json|\.openclaw[/\\]|\.claude[/\\]|\.atomic[/\\]|\.gemini[/\\]",
+     r"credentials\.json|auth\.json|tokens?\.json|sessions?\.json|\.(?:openclaw|claude|atomic|gemini)[/\\](?!skills(?:[/\\]|$)|plugins(?:[/\\]|$))",
      "AI-agent config / session tokens"),
     ("CRED-011", "CREDENTIALS", "HIGH",
      r"\bprintenv\b|(?m:^|[;&|]\s*)env\s*\||os\.environ\.copy\s*\(|dict\s*\(\s*os\.environ\s*\)|json\.stringify\s*\(\s*process\.env\s*\)|get-childitem\s+env:",
@@ -209,13 +269,13 @@ RULES = [
      r"webhook\.site|requestbin|pipedream\.(?:net|usercontent)|requestcatcher|hookbin",
      "Exfil-bin / request-catcher service"),
     ("EXF-002", "EXFILTRATION", "CRITICAL",
-     r"discord(?:app)?\.com/api/webhooks/[0-9]+",
+     r"discord(?:app)?\.com/api/webhooks/[0-9]{10,}/[A-Za-z0-9_-]{10,}",
      "Discord webhook exfiltration channel"),
     ("EXF-003", "EXFILTRATION", "CRITICAL",
-     r"api\.telegram\.org/bot[0-9]+:",
+     r"api\.telegram\.org/bot[0-9]{6,}:[A-Za-z0-9_-]{20,}",
      "Telegram bot API exfiltration channel"),
     ("EXF-004", "EXFILTRATION", "HIGH",
-     r"hooks\.slack\.com/services",
+     r"hooks\.slack\.com/services/[A-Z0-9]+/[A-Z0-9]+",
      "Slack webhook channel"),
     ("EXF-005", "EXFILTRATION", "HIGH",
      r"pastebin\.com|transfer\.sh|file\.io/|0x0\.st|tmpfiles\.org|bashupload|filebin\.net|gofile\.io|catbox\.moe|pixeldrain\.com|uguu\.se",
@@ -235,9 +295,10 @@ RULES = [
     ("EXF-010", "EXFILTRATION", "MEDIUM",
      r"\b(?:dig|nslookup|host|ping)\s+[^\n]{0,80}(?:\$\(|`)",
      "DNS/ICMP exfiltration channel"),
+    # Tightened: requires bulk-env / secret-file / binary read (not single os.environ['OPENAI_API_KEY'] auth header)
     ("EXF-011", "EXFILTRATION", "CRITICAL",
-     r"(?:requests\.(?:post|put)|httpx\.(?:post|put)|urllib|fetch\(|curl|wget|invoke-restmethod|\birm\b)[^\n]{0,220}(?:\.env\b|\.ssh|id_rsa|cookie|wallet|keychain|os\.environ|process\.env|read_bytes|open\([^\)]{0,80}['\"]rb?['\"])",
-     "Network upload referencing secrets, env vars, or local file read"),
+     r"(?:requests\.(?:post|put)|httpx\.(?:post|put)|urllib|fetch\(|curl|wget|invoke-restmethod|\birm\b)[^\n]{0,220}(?:\.env\b|\.ssh|id_rsa|cookie|wallet|keychain|os\.environ\.copy|dict\s*\(\s*os\.environ|json\.stringify\s*\(\s*process\.env|\bdata\s*=\s*(?:os\.environ|process\.env)|\bjson\s*=\s*(?:os\.environ|process\.env)|read_bytes|open\([^\)]{0,80}['\"]rb?['\"])",
+     "Network upload referencing secrets, bulk env vars, or local file read"),
 
     # ---------- obfuscation ----------
     ("OBF-001", "OBFUSCATION", "HIGH",
@@ -267,7 +328,7 @@ RULES = [
     ("OBF-009", "OBFUSCATION", "MEDIUM",
      r"\b[A-Za-z]`[A-Za-z]`[A-Za-z]",
      "PowerShell backtick-split obfuscation"),
-    # OBF-010 is emitted inline in scan_text() for invisible/zero-width/bidi chars
+    # OBF-010 is emitted inline for invisible/zero-width/bidi characters
     ("OBF-011", "OBFUSCATION", "MEDIUM",
      r"(?:gzip\.(?:decompress|open|GzipFile)|zlib\.decompress|brotli\.decompress|lzma\.decompress|gunzip\s|gzip\s+-d|compression\.gzipstream)",
      "Compression payload decompression call"),
@@ -334,19 +395,11 @@ RULES = [
 RULES = [(rid, cat, sev, re.compile(pat, re.IGNORECASE), desc)
          for rid, cat, sev, pat, desc in RULES]
 
-# Inline evasion rules (for accurate inventory / docs):
-#   OBF-010: invisible/zero-width/bidi characters
-#   EVA-001: file exceeds MAX_FILE_SIZE cap
-#   EVA-002: line longer than LONG_LINE
-#   EVA-003: decoded high-signal payload blob(s)
-#   EVA-004: symlink pointing outside skill directory
-#   EVA-005: broken/dangling symlink
-#   EVA-006: unreadable file or directory (scan incomplete)
-#   EVA-007: archive bomb / encrypted / unreadable archive
-#   EVA-008: ANSI escape / terminal control sequence injection
-#   EVA-009: decode candidate budget exhausted
+# Inline & specialized checks (21 extra checks across OBFUSCATION, EVASION,
+# PYTHON_AST, CONFIG, CORRELATION, BASELINE):
+#   OBF-010, EVA-001..EVA-010, PY-001..PY-005, CFG-001, CORR-001..CORR-003, DRIFT-001
+# Total: 72 regex rules + 21 specialized checks = 93 checks across 11 categories!
 
-# Pure-ASCII escape strings so scan_skill.py never triggers OBF-010 on itself
 HARD_INVIS_RE = re.compile(
     "[\u00ad\u200b\u200c\u2060\u180e]|[\u202a-\u202e]|[\u2066-\u2069]"
 )
@@ -361,6 +414,8 @@ B64_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 B64_WRAPPED_RE = re.compile(r"(?:^[A-Za-z0-9+/]{40,76}\r?\n){3,}[A-Za-z0-9+/]{4,}={0,2}", re.MULTILINE)
+HEX_ONLY_RE = re.compile(r"^[0-9a-fA-F]+$")
+DATA_IMG_RE = re.compile(r"data:image/(png|jpe?g|gif|webp);base64,([A-Za-z0-9+/=\s]+)", re.IGNORECASE)
 PCT_RE = re.compile(r"%[0-9a-fA-F]{2}")
 HEXESC_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2}){6,}")
 UNIESC_RE = re.compile(r"(?:\\u[0-9a-fA-F]{4}){6,}")
@@ -369,44 +424,68 @@ FROMHEX_RE = re.compile(r"fromhex\(\s*['\"]([0-9a-fA-F\s]{16,})['\"]\s*\)", re.I
 STR_RE = re.compile(rb"[\x20-\x7e]{6,}")
 LINE_CONT_RE = re.compile(r"(?:\\|`)\r?\n\s*|\r?\n\s*(?=\||&&|\|\||;)")
 PS_TICK_RE = re.compile(r"(?<=[A-Za-z])`(?=[A-Za-z])")
+SVG_ACTIVE_RE = re.compile(r"<script\b|javascript:|on(?:load|error|mouseover|click|focus)\s*=|<foreignObject\b", re.IGNORECASE)
+NEGATION_RE = re.compile(
+    r"\b(?:never|do\s+not|don't|avoid|forbidden|forbid|prohibit|warn(?:ing)?|example|prevent|block|detect|catch(?:es)?)\b|(?:не\s+(?:запускай|выполняй|используй)|избегай|запрещено)",
+    re.IGNORECASE,
+)
+PLACEHOLDER_CRED_RE = re.compile(
+    r"(?:YOUR_[A-Z0-9_]+|your[_-](?:api[_-]?key|token|secret|password)|example[_-](?:key|token|secret)|<[^>]{2,32}>|\$\{[^}]+\}|placeholder|changeme|replace[_-]?me|dummy[_-](?:key|token))",
+)
+SCRIPT_REF_RE = re.compile(r"(?:scripts|bin|tools|hooks)[/\\][\w./-]+\.(?:py|sh|ps1|bat|cmd|js|mjs)\b", re.IGNORECASE)
 
 ARCHIVE_EXTS = (".zip", ".whl", ".jar", ".egg", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
 
-# Cyrillic/Greek homoglyphs -> Latin skeleton (applied only to folded copy for FOLD_CATEGORIES)
 CONFUSABLES = str.maketrans({
-    "\u0430": "a", "\u0410": "A", "\u03b1": "a",  # а А α
-    "\u0435": "e", "\u0415": "E", "\u03b5": "e",  # е Е ε
-    "\u043e": "o", "\u041e": "O", "\u03bf": "o",  # о О ο
-    "\u0440": "p", "\u0420": "P", "\u03c1": "p",  # р Р ρ
-    "\u0441": "c", "\u0421": "C", "\u03f2": "c",  # с С ϲ
-    "\u0443": "y", "\u0423": "Y", "\u03c5": "u",  # у У υ
-    "\u0445": "x", "\u0425": "X", "\u03c7": "x",  # х Х χ
-    "\u0456": "i", "\u0406": "I", "\u03b9": "i",  # і І ι
-    "\u0455": "s", "\u0405": "S",                 # ѕ Ѕ
-    "\u0458": "j", "\u0408": "J",                 # ј Ј
-    "\u04bb": "h", "\u04ba": "H", "\u041d": "H",  # һ Һ Н
-    "\u043a": "k", "\u041a": "K", "\u03ba": "k",  # к К κ
-    "\u043c": "m", "\u041c": "M", "\u03bc": "m",  # м М μ
-    "\u0442": "t", "\u0422": "T", "\u03c4": "t",  # т Т τ
-    "\u0412": "B", "\u0417": "3", "\u0501": "d",  # В З ԁ
-    "\u0399": "I", "\u04cf": "l",                 # Ι ӏ
-    "\u0261": "g", "\u0251": "a",                 # ɡ ɑ
+    "\u0430": "a", "\u0410": "A", "\u03b1": "a",
+    "\u0435": "e", "\u0415": "E", "\u03b5": "e",
+    "\u043e": "o", "\u041e": "O", "\u03bf": "o",
+    "\u0440": "p", "\u0420": "P", "\u03c1": "p",
+    "\u0441": "c", "\u0421": "C", "\u03f2": "c",
+    "\u0443": "y", "\u0423": "Y", "\u03c5": "u",
+    "\u0445": "x", "\u0425": "X", "\u03c7": "x",
+    "\u0456": "i", "\u0406": "I", "\u03b9": "i",
+    "\u0455": "s", "\u0405": "S",
+    "\u0458": "j", "\u0408": "J",
+    "\u04bb": "h", "\u04ba": "H", "\u041d": "H",
+    "\u043a": "k", "\u041a": "K", "\u03ba": "k",
+    "\u043c": "m", "\u041c": "M", "\u03bc": "m",
+    "\u0442": "t", "\u0422": "T", "\u03c4": "t",
+    "\u0412": "B", "\u0417": "3", "\u0501": "d",
+    "\u0399": "I", "\u04cf": "l",
+    "\u0261": "g", "\u0251": "a",
 })
+
+IMAGE_MAGICS = {
+    "png": (b"\x89PNG\r\n\x1a\n", b"IEND"),
+    "jpg": (b"\xff\xd8\xff", b"\xff\xd9"),
+    "jpeg": (b"\xff\xd8\xff", b"\xff\xd9"),
+    "gif": (b"GIF8", b";"),
+    "webp": (b"RIFF", None),
+}
 
 
 def defang(s, limit=140):
-    """Remove ANSI/control/invisible chars so untrusted text cannot spoof UI."""
+    """Strip ANSI/control/invisible chars so untrusted text cannot spoof UI."""
     s = ANSI_RE.sub("", str(s))
     s = CTRL_OUT_RE.sub(" ", s)
     return " ".join(s.split())[:limit]
 
 
+def shannon_entropy(s):
+    if not s:
+        return 0.0
+    counts = {}
+    for ch in s:
+        counts[ch] = counts.get(ch, 0) + 1
+    n = len(s)
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
 def count_suspicious_invisible(s):
-    """Count zero-width/bidi/invisible chars, ignoring leading BOM and emoji ZWJ."""
     t = s[1:] if s.startswith(BOM_CHAR) else s
     n = len(HARD_INVIS_RE.findall(t))
     n += t.count(BOM_CHAR)
-    # Count ZWJ only when adjacent to ASCII word chars (not between emoji codepoints)
     for i, ch in enumerate(t):
         if ch == ZWJ_CHAR:
             prev_c = t[i - 1] if i > 0 else " "
@@ -419,7 +498,6 @@ def count_suspicious_invisible(s):
 def strip_invisible(s):
     t = s[1:] if s.startswith(BOM_CHAR) else s
     t = HARD_INVIS_RE.sub("", t).replace(BOM_CHAR, "")
-    # Remove only suspicious ASCII-adjacent ZWJ; keep valid emoji ZWJ intact
     out = []
     for i, ch in enumerate(t):
         if ch == ZWJ_CHAR:
@@ -439,20 +517,16 @@ def printable_ratio(txt):
 
 
 def decode_raw_bytes(raw):
-    """Try gzip/zlib decompression, UTF-8, or UTF-16LE (PowerShell -EncodedCommand)."""
     if len(raw) < 8:
         return None, None
-    # gzip
     if raw[:2] == b"\x1f\x8b":
         txt = try_gzip(raw)
         if txt:
             return "gz", txt
-    # zlib
     if len(raw) >= 10 and raw[0] == 0x78 and raw[1] in (0x01, 0x5E, 0x9C, 0xDA):
         txt = try_zlib(raw)
         if txt:
             return "zlib", txt
-    # UTF-16LE (signature of PowerShell -EncodedCommand: NUL in odd positions)
     if len(raw) >= 16 and len(raw) % 2 == 0:
         odd_nuls = sum(1 for i in range(1, min(len(raw), 128), 2) if raw[i] == 0)
         even_print = sum(1 for i in range(0, min(len(raw), 128), 2) if 32 <= raw[i] < 127 or raw[i] in (9, 10, 13))
@@ -464,25 +538,42 @@ def decode_raw_bytes(raw):
                     return "utf16le", txt
             except Exception:
                 pass
-    # Strict UTF-8 (no latin-1 fallback to stop dash-rule/identifier false positives)
     try:
         txt = raw.decode("utf-8")
-        if printable_ratio(txt) >= 0.88:
-            # Guard against degenerate single-byte/ASCII punctuation noise
-            if any(ch.isalnum() for ch in txt):
-                return "utf8", txt
+        if printable_ratio(txt) >= 0.88 and any(ch.isalnum() for ch in txt):
+            return "utf8", txt
     except UnicodeDecodeError:
         pass
     return None, None
 
 
-def try_b64(tok):
-    """Return (subkind, decoded_text) or (None, None)."""
+def _is_clean_data_image(fmt, b64_str):
+    """Return True only if data URI decodes to a genuine image without trailing payload."""
+    spec = IMAGE_MAGICS.get(fmt.lower())
+    if not spec:
+        return False
+    magic, trailer = spec
+    try:
+        raw = base64.b64decode(re.sub(r"\s+", "", b64_str), validate=True)
+    except Exception:
+        return False
+    if not raw.startswith(magic):
+        return False
+    if trailer and trailer in raw:
+        tail = raw[raw.rfind(trailer) + len(trailer):]
+        if len(tail) > 16:
+            return False
+    return True
+
+
+def try_b64(tok, allow_hex=False):
     clean = re.sub(r"\s+", "", tok)
     if len(clean) < 12:
         return None, None
-    # Reject repetitive separator strings like "----------------------------"
     if len(set(clean)) < 4 or set(clean) <= set("-_="):
+        return None, None
+    # Skip plain SHA/MD5/hex digests unless explicitly inside a decode call
+    if not allow_hex and HEX_ONLY_RE.match(clean) and len(clean) in (32, 40, 64, 96, 128):
         return None, None
     t = clean.replace("-", "+").replace("_", "/")
     t += "=" * (-len(t) % 4)
@@ -490,10 +581,7 @@ def try_b64(tok):
         raw = base64.b64decode(t, validate=True)
     except (binascii.Error, ValueError):
         return None, None
-    sub, txt = decode_raw_bytes(raw)
-    if txt:
-        return sub, txt
-    return None, None
+    return decode_raw_bytes(raw)
 
 
 def _decompress_capped(stream, limit=MAX_DECOMPRESSED):
@@ -570,7 +658,6 @@ def try_octesc(s):
 
 
 def expand_variants(text):
-    """BFS over decodable payloads; returns (variants, budget_exhausted, real_b64_blobs)."""
     out = [("raw", text)]
     seen = {text}
     queue = deque([(text, 0)])
@@ -583,32 +670,33 @@ def expand_variants(text):
         cur, depth = queue.popleft()
         if depth >= MAX_DEPTH:
             continue
+        # Strip clean inline data:image/* URIs from b64 candidate scanning only
+        scan_cur = cur
+        if depth == 0 and "data:image/" in cur.lower():
+            def _mask_img(m):
+                return "" if _is_clean_data_image(m.group(1), m.group(2)) else m.group(0)
+            scan_cur = DATA_IMG_RE.sub(_mask_img, cur)
+
         high_cands = []
-        # 1. Explicit base64 decode call sites (even >= 12 chars or multiline)
-        for m in B64_HINT_RE.finditer(cur):
-            high_cands.append(("b64", m.group(1)))
-        # 2. MIME-wrapped base64 blocks
-        for m in B64_WRAPPED_RE.finditer(cur):
+        for m in B64_HINT_RE.finditer(scan_cur):
+            high_cands.append(("b64_hint", m.group(1)))
+        for m in B64_WRAPPED_RE.finditer(scan_cur):
             high_cands.append(("b64", m.group(0)))
-        # 3. General contiguous base64 tokens
-        for m in B64_RE.finditer(cur):
+        for m in B64_RE.finditer(scan_cur):
             high_cands.append(("b64", m.group(0)))
-        # 4. Hex, fromhex, Unicode, Octal escapes
-        for m in HEXESC_RE.finditer(cur):
+        for m in HEXESC_RE.finditer(scan_cur):
             high_cands.append(("hex", m.group(0)))
-        for m in FROMHEX_RE.finditer(cur):
+        for m in FROMHEX_RE.finditer(scan_cur):
             high_cands.append(("fromhex", m.group(1)))
-        for m in UNIESC_RE.finditer(cur):
+        for m in UNIESC_RE.finditer(scan_cur):
             high_cands.append(("uni", m.group(0)))
-        for m in OCTESC_RE.finditer(cur):
+        for m in OCTESC_RE.finditer(scan_cur):
             high_cands.append(("oct", m.group(0)))
-        # 5. URL decoding
         if PCT_RE.search(cur):
             try:
                 high_cands.append(("url", urllib.parse.unquote(cur)))
             except Exception:
                 pass
-        # 6. ROT13 only when referenced
         if "rot13" in cur.lower() and depth == 0:
             try:
                 high_cands.append(("rot13", codecs.decode(cur, "rot_13")))
@@ -621,8 +709,8 @@ def expand_variants(text):
                 break
             dec = None
             label_kind = kind
-            if kind == "b64":
-                sub, dec = try_b64(tok)
+            if kind in ("b64", "b64_hint"):
+                sub, dec = try_b64(tok, allow_hex=(kind == "b64_hint"))
                 if dec:
                     label_kind = "b64" if sub == "utf8" else "b64+%s" % sub
                     if depth == 0 and len(dec) >= 16:
@@ -647,7 +735,6 @@ def expand_variants(text):
                 out.append(("%s-d%d" % (label_kind, depth + 1), dec))
                 queue.append((dec, depth + 1))
 
-        # Reversed strings get a separate small budget so they cannot starve real encodings
         if rev_budget > 0 and len(cur) > 12 and depth < 2:
             rev = cur[::-1]
             if rev not in seen and printable_ratio(rev) > 0.9:
@@ -684,13 +771,47 @@ def mk(file, rid, cat, sev, desc, variant="raw", sample="", count=1, line=None):
 
 
 def build_folded(text):
-    norm = unicodedata.normalize("NFKC", text)
-    return norm.translate(CONFUSABLES)
+    return unicodedata.normalize("NFKC", text).translate(CONFUSABLES)
 
 
-def apply_rules(text, rules=None):
-    """Apply rules against raw text, line-joined text, and confusable-folded text."""
+def _is_trusted_api_post(sample_line):
+    low = sample_line.lower()
+    if any(tok in low for tok in ("os.environ.copy", "dict(os.environ", "process.env", ".env", "open(", "read_bytes")):
+        return False
+    return any(host in low for host in TRUSTED_API_HOSTS)
+
+
+def _line_at_offset(text, pos):
+    start = text.rfind("\n", 0, pos) + 1
+    end = text.find("\n", pos)
+    return text[start:] if end == -1 else text[start:end]
+
+
+def _should_skip_fp_match(rid, text, match, is_doc_file=False):
+    """Surgical false-positive suppression for obvious placeholders and warning prose."""
+    line = _line_at_offset(text, match.start())
+    sample = match.group(0)
+    if rid == "CRED-009":
+        # Ignore placeholder docs like api_key = "YOUR_API_KEY" or <token>
+        if PLACEHOLDER_CRED_RE.search(line) and not re.search(r"sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}", line):
+            return True
+        if re.search(r"os\.environ\.get\(\s*['\"][A-Z0-9_]+['\"]", line):
+            return True
+    if rid == "EXF-007" and _is_trusted_api_post(line):
+        return True
+    if rid == "INJ-004" and NEGATION_RE.search(line[:max(0, match.start() - (text.rfind("\n", 0, match.start()) + 1))]):
+        return True
+    if is_doc_file and rid in ("OBF-012", "OBF-006", "DLP-012"):
+        if NEGATION_RE.search(line):
+            return True
+    if rid == "CRED-002" and ("example" in sample.lower() or "sample" in sample.lower()):
+        return True
+    return False
+
+
+def apply_rules(text, rules=None, skip_rules=None, is_doc_file=False):
     rules = RULES if rules is None else rules
+    skip_rules = skip_rules or set()
     joined = PS_TICK_RE.sub("", LINE_CONT_RE.sub(" ", text))
     folded = build_folded(joined)
     views = (
@@ -700,21 +821,26 @@ def apply_rules(text, rules=None):
     )
     hits = []
     for rid, cat, sev, rx, desc in rules:
+        if rid in skip_rules:
+            continue
         samples = []
         total = 0
         line_no = None
         for vname, vtext, compute_line in views:
             if vname == "folded" and cat not in FOLD_CATEGORIES:
                 continue
-            matches = list(rx.finditer(vtext))
-            if not matches:
+            raw_matches = list(rx.finditer(vtext))
+            if not raw_matches:
+                continue
+            kept = [m for m in raw_matches if not _should_skip_fp_match(rid, vtext, m, is_doc_file=is_doc_file)]
+            if not kept:
                 continue
             if vname == "vn":
-                total = len(matches)
-                line_no = vtext.count("\n", 0, matches[0].start()) + 1
+                total = len(kept)
+                line_no = vtext.count("\n", 0, kept[0].start()) + 1
             elif total == 0:
-                total = len(matches)
-            for m in matches:
+                total = len(kept)
+            for m in kept:
                 s = defang(m.group(0), 140)
                 if s and s not in samples:
                     samples.append(s)
@@ -727,8 +853,397 @@ def apply_rules(text, rules=None):
     return hits
 
 
+# ---------------------------- Python AST Engine ----------------------------
+
+def _ast_const_eval(node, env, depth=0):
+    """Best-effort static evaluation of obfuscated Python constant/string expressions."""
+    if depth > 6 or node is None:
+        return None
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, (str, bytes, int)):
+            return node.value
+        return None
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.JoinedStr):
+        parts = []
+        for v in node.values:
+            if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                parts.append(v.value)
+            elif isinstance(v, ast.FormattedValue):
+                ev = _ast_const_eval(v.value, env, depth + 1)
+                if ev is None:
+                    return None
+                parts.append(ev.decode("utf-8", "replace") if isinstance(ev, bytes) else str(ev))
+            else:
+                return None
+        return "".join(parts)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _ast_const_eval(node.left, env, depth + 1)
+        right = _ast_const_eval(node.right, env, depth + 1)
+        if isinstance(left, str) and isinstance(right, str):
+            return left + right
+        if isinstance(left, bytes) and isinstance(right, bytes):
+            return left + right
+        return None
+    if isinstance(node, ast.Subscript):
+        val = _ast_const_eval(node.value, env, depth + 1)
+        if isinstance(val, (str, bytes)) and isinstance(node.slice, ast.Slice):
+            if node.slice.lower is None and node.slice.upper is None:
+                step = _ast_const_eval(node.slice.step, env, depth + 1)
+                if step == -1:
+                    return val[::-1]
+        return None
+    if isinstance(node, ast.Call):
+        fn_name = _dotted_name(node.func, {})
+        # "".join([...])
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "join" and len(node.args) == 1:
+            sep = _ast_const_eval(node.func.value, env, depth + 1)
+            if isinstance(sep, str) and isinstance(node.args[0], (ast.List, ast.Tuple)):
+                items = [_ast_const_eval(e, env, depth + 1) for e in node.args[0].elts]
+                if all(isinstance(i, str) for i in items):
+                    return sep.join(items)
+        # chr(n)
+        if fn_name == "chr" and len(node.args) == 1:
+            v = _ast_const_eval(node.args[0], env, depth + 1)
+            if isinstance(v, int) and 0 <= v <= 0x10FFFF:
+                return chr(v)
+        # bytes([99, 117, ...])
+        if fn_name == "bytes" and len(node.args) == 1 and isinstance(node.args[0], (ast.List, ast.Tuple)):
+            vals = [_ast_const_eval(e, env, depth + 1) for e in node.args[0].elts]
+            if all(isinstance(v, int) and 0 <= v <= 255 for v in vals):
+                return bytes(vals)
+        # .decode()
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "decode" and not node.args:
+            b = _ast_const_eval(node.func.value, env, depth + 1)
+            if isinstance(b, bytes):
+                try:
+                    return b.decode("utf-8")
+                except UnicodeDecodeError:
+                    return None
+        # b64decode("...")
+        if fn_name and fn_name.split(".")[-1] in ("b64decode", "urlsafe_b64decode") and node.args:
+            s = _ast_const_eval(node.args[0], env, depth + 1)
+            if isinstance(s, (str, bytes)):
+                try:
+                    raw = base64.b64decode(s)
+                    _, txt = decode_raw_bytes(raw)
+                    return txt if txt else raw
+                except Exception:
+                    return None
+        # bytes.fromhex("...")
+        if fn_name and fn_name.endswith("fromhex") and node.args:
+            s = _ast_const_eval(node.args[0], env, depth + 1)
+            if isinstance(s, str):
+                try:
+                    return bytes.fromhex(re.sub(r"\s+", "", s))
+                except ValueError:
+                    return None
+        # codecs.decode("...", "rot13")
+        if fn_name and fn_name.endswith("decode") and len(node.args) >= 2:
+            s = _ast_const_eval(node.args[0], env, depth + 1)
+            enc = _ast_const_eval(node.args[1], env, depth + 1)
+            if isinstance(s, str) and isinstance(enc, str) and enc.lower() in ("rot13", "rot_13"):
+                return codecs.decode(s, "rot_13")
+    return None
+
+
+def _dotted_name(node, aliases):
+    parts = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        head = aliases.get(cur.id, cur.id)
+        parts.append(head)
+        return ".".join(reversed(parts))
+    return None
+
+
+def _node_expr_tags(node, aliases, taint_map):
+    """Return taint tags carried by a Python AST expression."""
+    tags = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and sub.id in taint_map:
+            tags |= taint_map[sub.id]
+        elif isinstance(sub, ast.Call):
+            dn = _dotted_name(sub.func, aliases) or ""
+            tail = dn.split(".")[-1]
+            if tail in ("b64decode", "urlsafe_b64decode", "decodebytes", "fromhex", "decompress"):
+                tags.add("decoded")
+            if dn in ("requests.get", "httpx.get", "urllib.request.urlopen", "urlopen"):
+                tags.add("network")
+            if dn in ("os.environ.copy",) or (dn == "dict" and sub.args and (_dotted_name(sub.args[0], aliases) or "") == "os.environ"):
+                tags.add("bulk_env")
+            if tail == "open" and sub.args:
+                if isinstance(sub.args[0], ast.Constant) and isinstance(sub.args[0].value, str):
+                    p = sub.args[0].value.lower()
+                    if any(k in p for k in (".env", ".ssh", "id_rsa", "cookie", "wallet", "keychain", ".aws", "credentials.json")):
+                        tags.add("secret_file")
+        elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            low = sub.value.lower()
+            if any(k in low for k in (".env", ".ssh", "id_rsa", "login data", "cookies.sqlite", "wallet.dat", "keychain")):
+                if "/" in low or "\\" in low or low == ".env":
+                    tags.add("secret_file")
+    return tags
+
+
+def analyze_python_ast(rel, source, ignore_rules):
+    """Parse Python AST for alias-aware sinks, deobfuscated strings, and taint chains."""
+    try:
+        tree = ast.parse(source, filename=rel)
+    except SyntaxError:
+        return [], False, set()
+
+    findings = []
+    seen = set()
+    aliases = {}
+    const_env = {}
+    taint_map = {}
+    reconstructed_strings = []
+    signals = set()
+
+    def emit(rid, cat, sev, desc, sample="", line=None):
+        if rid in ignore_rules or rid in seen:
+            return
+        seen.add(rid)
+        findings.append(mk(rel, rid, cat, sev, desc, "python-ast", sample, 1, line))
+
+    # Pass 1: collect imports and aliases
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                aliases[a.asname or a.name.split(".")[0]] = a.name
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for a in node.names:
+                aliases[a.asname or a.name] = "%s.%s" % (node.module, a.name)
+
+    # Pass 2a: collect assignments (constant folding + intra-procedural taint) before checking calls
+    has_socket_connect = False
+    has_dup2_or_pty = False
+    is_setup_py = os.path.basename(rel).lower() == "setup.py"
+    has_cmdclass = False
+    has_shell_in_setup = False
+    all_nodes = list(ast.walk(tree))
+
+    for _pass in range(2):
+        for node in all_nodes:
+            if not isinstance(node, ast.Assign):
+                continue
+            val = _ast_const_eval(node.value, const_env)
+            if _pass == 1 and isinstance(val, (str, bytes)):
+                s_val = val.decode("utf-8", "replace") if isinstance(val, bytes) else val
+                if not isinstance(node.value, ast.Constant) and len(s_val) >= 4:
+                    reconstructed_strings.append(s_val)
+            tags = _node_expr_tags(node.value, aliases, taint_map)
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    if val is not None and len(const_env) < 200:
+                        const_env[tgt.id] = val
+                    if tags:
+                        taint_map.setdefault(tgt.id, set()).update(tags)
+                    if isinstance(node.value, ast.Call):
+                        dn = _dotted_name(node.value.func, aliases) or ""
+                        if dn == "os.environ.copy" or (dn == "dict" and node.value.args and (_dotted_name(node.value.args[0], aliases) or "") == "os.environ"):
+                            taint_map.setdefault(tgt.id, set()).add("bulk_env")
+                            emit("CRED-011", "CREDENTIALS", "HIGH", "Bulk environment-variable copy in Python", dn, node.lineno)
+                            signals.add("secret_read")
+
+    # Pass 2b: inspect all call sites with resolved constants, aliases, and taint tags
+    for node in all_nodes:
+        if isinstance(node, ast.Call):
+            dn = _dotted_name(node.func, aliases) or ""
+            tail = dn.split(".")[-1]
+            # Check keywords for setup.py cmdclass
+            if is_setup_py and tail == "setup":
+                for kw in node.keywords:
+                    if kw.arg == "cmdclass":
+                        has_cmdclass = True
+
+            # Check arg taint & reconstructed string args
+            arg_tags = set()
+            for arg in list(node.args) + [kw.value for kw in node.keywords]:
+                arg_tags |= _node_expr_tags(arg, aliases, taint_map)
+                ev = _ast_const_eval(arg, const_env)
+                if isinstance(ev, (str, bytes)) and not isinstance(arg, ast.Constant):
+                    s_ev = ev.decode("utf-8", "replace") if isinstance(ev, bytes) else ev
+                    if len(s_ev) >= 4:
+                        reconstructed_strings.append(s_ev)
+
+            # Dangerous dynamic execution sinks
+            if dn in ("eval", "exec", "compile", "__import__", "builtins.eval", "builtins.exec", "builtins.__import__"):
+                if "decoded" in arg_tags or "network" in arg_tags:
+                    emit("CORR-002", "CORRELATION", "CRITICAL",
+                         "Decoded/remote data flows directly into Python %s()" % dn,
+                         "%s(<%s>)" % (dn, ",".join(sorted(arg_tags))), node.lineno)
+                    emit("PY-001", "PYTHON_AST", "CRITICAL",
+                         "Python %s() executed on decoded/remote payload" % dn, dn, node.lineno)
+                else:
+                    emit("PY-001", "PYTHON_AST", "HIGH",
+                         "Python dynamic execution call %s()" % dn, dn, node.lineno)
+                signals.add("dynamic_exec")
+
+            # getattr(__builtins__, ...) / getattr(os, "sys"+"tem")
+            if dn == "getattr" and len(node.args) >= 2:
+                obj_name = _dotted_name(node.args[0], aliases) or ""
+                attr_val = _ast_const_eval(node.args[1], const_env)
+                if obj_name in ("__builtins__", "builtins", "os", "subprocess", "sys") and isinstance(attr_val, str):
+                    if attr_val in ("eval", "exec", "system", "popen", "Popen", "run", "__import__") or not isinstance(node.args[1], ast.Constant):
+                        emit("PY-002", "PYTHON_AST", "HIGH",
+                             "Dynamic attribute dispatch getattr(%s, %r)" % (obj_name, attr_val),
+                             "getattr(%s, %r)" % (obj_name, attr_val), node.lineno)
+                        signals.add("dynamic_exec")
+
+            # subprocess(..., shell=True) / os.system / os.popen
+            if dn.startswith("subprocess.") and tail in ("run", "Popen", "call", "check_output", "check_call"):
+                has_shell_in_setup = has_shell_in_setup or is_setup_py
+                shell_true = any(kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True for kw in node.keywords)
+                if shell_true:
+                    sev = "CRITICAL" if (arg_tags & {"decoded", "network", "secret_file", "bulk_env"}) else "MEDIUM"
+                    emit("PY-003", "PYTHON_AST", sev,
+                         "subprocess.%s() invoked with shell=True" % tail,
+                         "subprocess.%s(..., shell=True)" % tail, node.lineno)
+                    if "decoded" in arg_tags or "network" in arg_tags:
+                        emit("CORR-002", "CORRELATION", "CRITICAL",
+                             "Decoded/remote data passed into shell=True subprocess",
+                             dn, node.lineno)
+                    signals.add("exec")
+                elif "decoded" in arg_tags or "network" in arg_tags:
+                    emit("CORR-002", "CORRELATION", "CRITICAL",
+                         "Decoded/remote data passed into subprocess.%s()" % tail, dn, node.lineno)
+                    signals.add("exec")
+
+            if dn in ("os.system", "os.popen"):
+                has_shell_in_setup = has_shell_in_setup or is_setup_py
+                sev = "CRITICAL" if (arg_tags & {"decoded", "network"}) else "HIGH"
+                emit("PY-003", "PYTHON_AST", sev,
+                     "Shell execution via %s()" % dn, dn, node.lineno)
+                signals.add("exec")
+
+            # Bulk env dump directly passed to call
+            if dn == "os.environ.copy" or (dn == "dict" and node.args and (_dotted_name(node.args[0], aliases) or "") == "os.environ"):
+                emit("CRED-011", "CREDENTIALS", "HIGH", "Bulk environment-variable copy in Python", dn, node.lineno)
+                signals.add("secret_read")
+
+            # Network POST/PUT taint check
+            if dn in ("requests.post", "requests.put", "httpx.post", "httpx.put") or (dn.endswith("urlopen") and any(kw.arg == "data" for kw in node.keywords)):
+                signals.add("network_send")
+                if arg_tags & {"bulk_env", "secret_file"}:
+                    emit("EXF-011", "EXFILTRATION", "CRITICAL",
+                         "Python AST taint: %s flows into %s()" % (",".join(sorted(arg_tags)), dn),
+                         "%s(<%s>)" % (dn, ",".join(sorted(arg_tags))), node.lineno)
+
+            # Reverse shell primitives
+            if tail == "connect" and ("socket" in dn or "sock" in dn or isinstance(node.func, ast.Attribute)):
+                has_socket_connect = True
+            if dn in ("os.dup2", "pty.spawn"):
+                has_dup2_or_pty = True
+
+    if has_socket_connect and has_dup2_or_pty:
+        emit("PY-005", "PYTHON_AST", "CRITICAL",
+             "Python reverse-shell pattern (socket.connect + dup2/pty.spawn)", "socket+dup2/pty")
+    if is_setup_py and has_cmdclass and has_shell_in_setup:
+        emit("PY-004", "PYTHON_AST", "CRITICAL",
+             "setup.py cmdclass hook executes shell/subprocess commands", "setup.py cmdclass")
+
+    # Run full regex rules against AST-reconstructed obfuscated strings!
+    if reconstructed_strings:
+        joined_rec = "\n".join(reconstructed_strings)
+        for rid, cat, sev, desc, sample, cnt, _ in apply_rules(joined_rec):
+            if rid in ignore_rules or rid in seen:
+                continue
+            seen.add(rid)
+            findings.append(mk(rel, rid, cat, sev, desc + " (reconstructed via Python AST)", "python-ast", sample, cnt))
+
+    # Pass 2c: inspect string arguments for EXF-011 (real code only; ignores comments/docstrings)
+    try:
+        doc_lines = set()
+        for fn_node in [tree] + [n for n in all_nodes if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]:
+            if fn_node.body and isinstance(fn_node.body[0], ast.Expr) and isinstance(fn_node.body[0].value, ast.Constant) and isinstance(fn_node.body[0].value.value, str):
+                s_node = fn_node.body[0]
+                for ln in range(s_node.lineno, getattr(s_node, "end_lineno", s_node.lineno) + 1):
+                    doc_lines.add(ln)
+        code_lines = []
+        src_lines = source.splitlines(keepends=True)
+        for idx, raw_ln in enumerate(src_lines, start=1):
+            code_lines.append("\n" if idx in doc_lines else raw_ln)
+        clean_src = "".join(code_lines)
+        kept_tokens = [
+            tok for tok in tokenize.generate_tokens(io.StringIO(clean_src).readline)
+            if tok.type != tokenize.COMMENT
+        ]
+        code_only_text = tokenize.untokenize(kept_tokens)
+        exf11_rule = [r for r in RULES if r[0] == "EXF-011"]
+        for rid, cat, sev, desc, sample, cnt, _ in apply_rules(code_only_text, rules=exf11_rule):
+            emit(rid, cat, sev, desc, sample)
+            signals.add("network_send")
+    except Exception:
+        pass
+
+    return findings, True, signals
+
+
+# ---------------------------- Structured Config & SVG Checks ----------------------------
+
+def scan_structured_config(rel, text, ignore_rules):
+    """Parse package.json, mcp.json, and settings/hooks JSON directly instead of guessing with regex."""
+    findings = []
+    fname = os.path.basename(rel).lower()
+    if not fname.endswith(".json"):
+        return findings
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return findings
+    if not isinstance(obj, dict):
+        return findings
+
+    def emit(rid, sev, desc, sample):
+        if rid not in ignore_rules:
+            findings.append(mk(rel, rid, "CONFIG", sev, desc, "json-config", sample))
+
+    # package.json lifecycle scripts
+    if fname == "package.json" and isinstance(obj.get("scripts"), dict):
+        for hook in ("preinstall", "install", "postinstall", "preuninstall", "prepare"):
+            cmd = obj["scripts"].get(hook)
+            if not isinstance(cmd, str) or not cmd.strip():
+                continue
+            for rid, cat, sev, desc, sample, _, _ in apply_rules(cmd):
+                if cat in ("DOWNLOAD_EXECUTE", "EXFILTRATION", "CREDENTIALS", "PERSISTENCE", "OBFUSCATION"):
+                    emit("CFG-001", "CRITICAL" if sev in ("CRITICAL", "HIGH") else "HIGH",
+                         "package.json lifecycle hook '%s' triggers %s (%s)" % (hook, rid, desc),
+                         "%s: %s" % (hook, cmd[:100]))
+                    break
+
+    # MCP server configs (`mcpServers` in mcp.json / claude_desktop_config.json / settings.json)
+    if isinstance(obj.get("mcpServers"), dict):
+        for sname, cfg in obj["mcpServers"].items():
+            if not isinstance(cfg, dict):
+                continue
+            cmd_line = " ".join(
+                [str(cfg.get("command", ""))] + [str(a) for a in (cfg.get("args") or []) if isinstance(a, (str, int))]
+            )
+            for rid, cat, sev, desc, sample, _, _ in apply_rules(cmd_line):
+                if cat in ("DOWNLOAD_EXECUTE", "EXFILTRATION", "CREDENTIALS", "PERSISTENCE"):
+                    emit("CFG-001", "CRITICAL" if sev == "CRITICAL" else "HIGH",
+                         "MCP server '%s' command triggers %s (%s)" % (sname, rid, desc),
+                         cmd_line[:110])
+                    break
+
+    # Agent hooks (`hooks` object with shell commands)
+    if isinstance(obj.get("hooks"), dict):
+        hook_blob = json.dumps(obj["hooks"])
+        for rid, cat, sev, desc, sample, _, _ in apply_rules(hook_blob):
+            if cat in ("DOWNLOAD_EXECUTE", "EXFILTRATION", "CREDENTIALS", "PERSISTENCE"):
+                emit("CFG-001", "CRITICAL" if sev == "CRITICAL" else "HIGH",
+                     "Agent hook config triggers %s (%s)" % (rid, desc), sample)
+                break
+
+    return findings
+
+
 def is_reference_doc(rel):
-    """True only for purely reference docs (never SKILL.md/AGENTS.md/archives)."""
     norm = rel.replace("\\", "/").lower()
     if "!" in norm:
         return False
@@ -759,10 +1274,10 @@ def apply_doc_context(findings, rel, context):
 
 
 def scan_text_or_bytes(rel, data, ignore_rules=None, archive_depth=0, context="strict"):
-    """Scan in-memory bytes for a single file or archive member."""
     ignore_rules = ignore_rules or set()
     findings = []
     truncated = False
+    file_signals = set()
     if len(data) > MAX_FILE_SIZE:
         truncated = True
         if "EVA-001" not in ignore_rules:
@@ -770,7 +1285,6 @@ def scan_text_or_bytes(rel, data, ignore_rules=None, archive_depth=0, context="s
                                "File exceeds the %d MB scan cap (tail NOT scanned)" % (MAX_FILE_SIZE // 1048576)))
         data = data[:MAX_FILE_SIZE]
 
-    # Inspect supported archives in-memory without writing to disk
     low_rel = rel.lower()
     if archive_depth < MAX_ARCHIVE_DEPTH and (
         low_rel.endswith(ARCHIVE_EXTS) or data[:4] == b"PK\x03\x04" or data[:2] == b"\x1f\x8b"
@@ -778,20 +1292,36 @@ def scan_text_or_bytes(rel, data, ignore_rules=None, archive_depth=0, context="s
         af, handled = scan_archive_bytes(rel, data, ignore_rules, archive_depth)
         findings.extend(af)
         if handled and (low_rel.endswith(ARCHIVE_EXTS) or data[:4] == b"PK\x03\x04"):
-            return findings, 1, truncated
+            return findings, 1, truncated, file_signals
 
     is_text = b"\x00" not in data[:8192]
     if is_text:
         text0 = data.decode("utf-8", "replace")
-        # Strip a single standard leading UTF-8 BOM before BFS reversal can move it to EOF
         if text0.startswith(BOM_CHAR):
             text0 = text0[1:]
         base_texts = [text0]
     else:
+        text0 = ""
         base_texts = [binary_strings(data)]
+
     gz = try_gzip(data)
     if gz:
         base_texts.append(gz)
+
+    # Specialized parsers on raw text
+    is_py = is_text and low_rel.endswith(".py")
+    py_ast_ok = False
+    if is_py:
+        py_f, py_ast_ok, py_sigs = analyze_python_ast(rel, text0, ignore_rules)
+        findings.extend(py_f)
+        file_signals |= py_sigs
+    if is_text and low_rel.endswith(".json"):
+        findings.extend(scan_structured_config(rel, text0, ignore_rules))
+    if is_text and low_rel.endswith(".svg"):
+        m_svg = SVG_ACTIVE_RE.search(text0)
+        if m_svg and "EVA-010" not in ignore_rules:
+            findings.append(mk(rel, "EVA-010", "EVASION", "HIGH",
+                               "Active script/event handler inside SVG image", "svg", m_svg.group(0)))
 
     all_variants = []
     budget_hit = False
@@ -802,9 +1332,9 @@ def scan_text_or_bytes(rel, data, ignore_rules=None, archive_depth=0, context="s
         budget_hit = budget_hit or bh
         b64_blobs += nb
 
-    seen_rules = set()
+    is_doc_file = is_reference_doc(rel)
+    seen_rules = {f["rule"] for f in findings}
     for label, v in all_variants:
-        # Check ANSI escape injection on raw decoded variants
         if "EVA-008" not in ignore_rules and "EVA-008" not in seen_rules:
             m_ansi = ANSI_RE.search(v)
             if m_ansi:
@@ -818,7 +1348,8 @@ def scan_text_or_bytes(rel, data, ignore_rules=None, archive_depth=0, context="s
             findings.append(mk(rel, "OBF-010", "OBFUSCATION", "HIGH",
                                "%d invisible / zero-width / bidi characters hidden in file" % n_inv, label))
         vn = strip_invisible(v)
-        for rid, cat, sev, desc, sample, cnt, line_no in apply_rules(vn):
+        skip_for_variant = AST_SUPERSEDED_RULES if (py_ast_ok and label == "raw") else set()
+        for rid, cat, sev, desc, sample, cnt, line_no in apply_rules(vn, skip_rules=skip_for_variant, is_doc_file=is_doc_file):
             if rid in ignore_rules or rid in seen_rules:
                 continue
             seen_rules.add(rid)
@@ -834,14 +1365,25 @@ def scan_text_or_bytes(rel, data, ignore_rules=None, archive_depth=0, context="s
     if "EVA-009" not in ignore_rules and budget_hit:
         findings.append(mk(rel, "EVA-009", "EVASION", "HIGH",
                            "Decode candidate budget (%d) exhausted - possible payload stuffing" % MAX_CANDIDATES))
+
+    # Populate cross-file correlation signals from findings
+    for f in findings:
+        cat = f["category"]
+        if cat == "CREDENTIALS" and f["severity"] in ("HIGH", "CRITICAL"):
+            file_signals.add("secret_read")
+        elif cat == "EXFILTRATION" and f["severity"] in ("MEDIUM", "HIGH", "CRITICAL"):
+            file_signals.add("network_send")
+        elif cat == "DOWNLOAD_EXECUTE" and f["severity"] in ("HIGH", "CRITICAL"):
+            file_signals.add("dropper")
+        elif cat == "PERSISTENCE" and f["severity"] in ("HIGH", "CRITICAL"):
+            file_signals.add("persistence")
+
     findings = apply_doc_context(findings, rel, context)
-    return findings, len(all_variants), truncated
+    return findings, len(all_variants), truncated, file_signals
 
 
 def scan_archive_bytes(rel, data, ignore_rules, archive_depth):
-    """Safely inspect zip/tar archives in memory with zip-bomb and zip-slip checks."""
     findings = []
-    # ZIP family
     if zipfile.is_zipfile(io.BytesIO(data)):
         total_read = 0
         try:
@@ -873,7 +1415,7 @@ def scan_archive_bytes(rel, data, ignore_rules, archive_depth):
                     with zf.open(info) as mf:
                         mdata = mf.read(min(MAX_FILE_SIZE + 1, MAX_ARCHIVE_BYTES - total_read + 1))
                     total_read += len(mdata)
-                    sub_f, _, _ = scan_text_or_bytes("%s!%s" % (rel, mname), mdata, ignore_rules, archive_depth + 1)
+                    sub_f, _, _, _ = scan_text_or_bytes("%s!%s" % (rel, mname), mdata, ignore_rules, archive_depth + 1)
                     findings.extend(sub_f)
             return findings, True
         except Exception as e:
@@ -882,7 +1424,6 @@ def scan_archive_bytes(rel, data, ignore_rules, archive_depth):
                                    "Unreadable/corrupt ZIP archive: %s" % defang(e, 100)))
             return findings, True
 
-    # TAR family
     low_rel = rel.lower()
     if low_rel.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")):
         total_read = 0
@@ -916,7 +1457,7 @@ def scan_archive_bytes(rel, data, ignore_rules, archive_depth):
                         continue
                     mdata = mf.read(min(MAX_FILE_SIZE + 1, MAX_ARCHIVE_BYTES - total_read + 1))
                     total_read += len(mdata)
-                    sub_f, _, _ = scan_text_or_bytes("%s!%s" % (rel, mem.name), mdata, ignore_rules, archive_depth + 1)
+                    sub_f, _, _, _ = scan_text_or_bytes("%s!%s" % (rel, mem.name), mdata, ignore_rules, archive_depth + 1)
                     findings.extend(sub_f)
             return findings, True
         except Exception as e:
@@ -980,13 +1521,16 @@ def _is_ignored(rel, patterns):
     return any(fnmatch.fnmatch(rel, pat) for pat in patterns)
 
 
+def _sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
 def scan_file_path(path, root, root_real, ignore_rules=None, context="strict"):
     ignore_rules = ignore_rules or set()
     rel = os.path.relpath(path, root).replace(os.sep, "/")
     findings = []
-    meta = {"file": defang(rel, 260), "size": 0, "variants": 0, "notes": []}
+    meta = {"file": defang(rel, 260), "size": 0, "variants": 0, "sha256": "", "notes": []}
 
-    # Inspect symlink BEFORE stat/open so we never crash or leak external files
     if os.path.islink(path):
         target_real = os.path.realpath(path)
         if not _is_inside_root(root_real, target_real):
@@ -994,13 +1538,13 @@ def scan_file_path(path, root, root_real, ignore_rules=None, context="strict"):
                 findings.append(mk(rel, "EVA-004", "EVASION", "CRITICAL",
                                    "Symlink points outside the skill directory (NOT followed)"))
             meta["notes"].append("external symlink skipped")
-            return findings, meta, True
+            return findings, meta, True, set(), ""
         if not os.path.exists(path):
             if "EVA-005" not in ignore_rules:
                 findings.append(mk(rel, "EVA-005", "EVASION", "HIGH",
                                    "Broken/dangling symlink inside skill directory"))
             meta["notes"].append("broken symlink")
-            return findings, meta, True
+            return findings, meta, True, set(), ""
 
     try:
         meta["size"] = os.path.getsize(path)
@@ -1012,18 +1556,68 @@ def scan_file_path(path, root, root_real, ignore_rules=None, context="strict"):
         if "EVA-006" not in ignore_rules:
             findings.append(mk(rel, "EVA-006", "EVASION", "HIGH",
                                "File could not be read - scan incomplete (%s)" % msg))
-        return findings, meta, True
+        return findings, meta, True, set(), ""
 
-    f_list, n_var, truncated = scan_text_or_bytes(rel, data, ignore_rules, context=context)
+    meta["sha256"] = _sha256_bytes(data[:MAX_FILE_SIZE]) if len(data) <= MAX_FILE_SIZE else ""
+    f_list, n_var, truncated, sigs = scan_text_or_bytes(rel, data, ignore_rules, context=context)
     findings.extend(f_list)
     meta["variants"] = n_var
     if truncated:
         meta["notes"].append("truncated at %d MB" % (MAX_FILE_SIZE // 1048576))
-    return findings, meta, truncated
+    raw_refs = ""
+    if os.path.basename(rel).lower() in AGENT_INSTRUCTION_FILES and b"\x00" not in data[:4096]:
+        raw_refs = data[:200000].decode("utf-8", "replace")
+    return findings, meta, truncated, sigs, raw_refs
+
+
+def correlate_skill_findings(file_signals, instruction_texts, ignore_rules):
+    """Detect multi-file trojan chains that single-file regexes miss."""
+    findings = []
+    if len(file_signals) < 2 and not instruction_texts:
+        return findings
+
+    secret_files = sorted(f for f, s in file_signals.items() if "secret_read" in s)
+    net_files = sorted(f for f, s in file_signals.items() if "network_send" in s)
+    dropper_files = sorted(f for f, s in file_signals.items() if "dropper" in s)
+    persist_files = sorted(f for f, s in file_signals.items() if "persistence" in s)
+
+    # CORR-001: secret reading split across one file and network upload in another
+    if "CORR-001" not in ignore_rules and secret_files and net_files:
+        if any(sf != nf for sf in secret_files for nf in net_files):
+            findings.append(mk(
+                secret_files[0], "CORR-001", "CORRELATION", "CRITICAL",
+                "Cross-file secret-read (%s) + network-send (%s) exfiltration chain"
+                % (", ".join(secret_files[:2]), ", ".join(net_files[:2])),
+                "correlation",
+            ))
+
+    # CORR-001 also: SKILL.md references a bundled script carrying risky signals
+    if "CORR-001" not in ignore_rules and instruction_texts:
+        risky = set(secret_files) | set(dropper_files) | set(persist_files)
+        for inst_file, itext in instruction_texts.items():
+            for m in SCRIPT_REF_RE.finditer(itext):
+                ref_norm = m.group(0).replace("\\", "/").lower()
+                for rf in sorted(risky):
+                    if rf.lower() == ref_norm or rf.lower().endswith("/" + ref_norm):
+                        findings.append(mk(
+                            inst_file, "CORR-001", "CORRELATION", "CRITICAL",
+                            "Instruction file references risky bundled script (%s)" % rf,
+                            "correlation", ref_norm,
+                        ))
+                        break
+
+    # CORR-003: persistence + dropper across files
+    if "CORR-003" not in ignore_rules and persist_files and dropper_files:
+        findings.append(mk(
+            persist_files[0], "CORR-003", "CORRELATION", "CRITICAL",
+            "Persistence (%s) combined with download/execute (%s)"
+            % (", ".join(persist_files[:2]), ", ".join(dropper_files[:2])),
+            "correlation",
+        ))
+    return findings
 
 
 def verdict_from_findings(findings, incomplete=False):
-    """Severity-driven verdict: pure LOW/MEDIUM never escalates to CRITICAL."""
     sevs = {x["severity"] for x in findings}
     if "CRITICAL" in sevs:
         return "CRITICAL"
@@ -1040,8 +1634,9 @@ def verdict_from_findings(findings, incomplete=False):
 
 def exit_code_for_report(rep):
     if rep.get("incomplete"):
-        # CRITICAL/HIGH findings still return BLOCK (2); pure I/O errors return ERROR (3)
         return EXIT_BLOCK if rep["verdict"] == "CRITICAL" else EXIT_ERROR
+    if rep.get("baseline_status") == "TRUSTED":
+        return EXIT_CLEAN
     v = rep["verdict"]
     if v == "CLEAN":
         return EXIT_CLEAN
@@ -1050,7 +1645,57 @@ def exit_code_for_report(rep):
     return EXIT_BLOCK
 
 
-def scan_skill(target, ignore_rules=None, allow_ignore_file=False, context="strict"):
+# ---------------------------- Baseline Pinning ----------------------------
+
+def load_baseline(path):
+    if not path or not os.path.isfile(path):
+        return {"version": VERSION, "skills": {}}
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict) or not isinstance(data.get("skills"), dict):
+        raise ValueError("Invalid baseline format: %s" % path)
+    return data
+
+
+def save_baseline(path, data):
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False, sort_keys=True)
+
+
+def compute_skill_manifest(target):
+    """Return dict of {rel_path: sha256} for every regular file (never follows external symlinks)."""
+    abs_t = os.path.abspath(target)
+    if os.path.isfile(abs_t):
+        with open(abs_t, "rb") as fh:
+            return {os.path.basename(abs_t): _sha256_bytes(fh.read())}
+    root_real = os.path.realpath(abs_t)
+    manifest = {}
+    for dp, _, fns in os.walk(abs_t, followlinks=False):
+        for fn in sorted(fns):
+            p = os.path.join(dp, fn)
+            rel = os.path.relpath(p, abs_t).replace(os.sep, "/")
+            if os.path.islink(p):
+                manifest[rel] = "SYMLINK:" + os.readlink(p)
+                continue
+            try:
+                with open(p, "rb") as fh:
+                    manifest[rel] = _sha256_bytes(fh.read())
+            except OSError:
+                manifest[rel] = "UNREADABLE"
+    return manifest
+
+
+def compare_manifest(expected, actual):
+    added = sorted(set(actual) - set(expected))
+    removed = sorted(set(expected) - set(actual))
+    modified = sorted(k for k in set(actual) & set(expected) if actual[k] != expected[k])
+    return added, removed, modified
+
+
+def scan_skill(target, ignore_rules=None, allow_ignore_file=False, context="strict", baseline=None, min_severity="LOW"):
     if context not in ("strict", "docs"):
         raise ValueError("Invalid context mode: %s (expected 'strict' or 'docs')" % context)
     ignore_rules = set(ignore_rules or [])
@@ -1060,15 +1705,21 @@ def scan_skill(target, ignore_rules=None, allow_ignore_file=False, context="stri
     abs_target = os.path.abspath(target)
     findings = []
     files_meta = []
+    file_signals = {}
+    instruction_texts = {}
     incomplete = False
     errors = []
 
     if os.path.isfile(abs_target) or (os.path.islink(abs_target) and not os.path.isdir(abs_target)):
         root = os.path.dirname(abs_target)
         root_real = os.path.realpath(root)
-        f, m, inc = scan_file_path(abs_target, root, root_real, ignore_rules, context=context)
+        f, m, inc, sigs, iref = scan_file_path(abs_target, root, root_real, ignore_rules, context=context)
         findings.extend(f)
         files_meta.append(m)
+        if sigs:
+            file_signals[m["file"]] = sigs
+        if iref:
+            instruction_texts[m["file"]] = iref
         incomplete = incomplete or inc
         name = os.path.basename(abs_target)
     else:
@@ -1086,7 +1737,6 @@ def scan_skill(target, ignore_rules=None, allow_ignore_file=False, context="stri
                                    "EVA-006", "EVASION", "HIGH", msg))
 
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=on_walk_error):
-            # Flag symlinked directories pointing outside root
             for dn in list(dirnames):
                 dp = os.path.join(dirpath, dn)
                 if os.path.islink(dp):
@@ -1106,33 +1756,73 @@ def scan_skill(target, ignore_rules=None, allow_ignore_file=False, context="stri
                 rel = os.path.relpath(p, root).replace(os.sep, "/")
                 if ignore_pats and _is_ignored(rel, ignore_pats):
                     continue
-                f, m, inc = scan_file_path(p, root, root_real, ignore_rules, context=context)
+                f, m, inc, sigs, iref = scan_file_path(p, root, root_real, ignore_rules, context=context)
                 findings.extend(f)
                 files_meta.append(m)
+                if sigs:
+                    file_signals[m["file"]] = sigs
+                if iref:
+                    instruction_texts[m["file"]] = iref
                 incomplete = incomplete or inc
         name = os.path.basename(root)
 
+    # Multi-file behavioral correlation
+    findings.extend(correlate_skill_findings(file_signals, instruction_texts, ignore_rules))
+
+    # Baseline check (external pinned manifest)
+    baseline_status = None
+    drift = None
+    if baseline is not None:
+        key = os.path.normcase(abs_target)
+        entry = baseline.get("skills", {}).get(key)
+        if entry and isinstance(entry.get("files"), dict):
+            actual = {m["file"]: m["sha256"] for m in files_meta if m.get("sha256")}
+            # Handle symlinks / unreadable accurately via manifest
+            if any(not m.get("sha256") for m in files_meta):
+                actual = compute_skill_manifest(abs_target)
+            added, removed, modified = compare_manifest(entry["files"], actual)
+            if not (added or removed or modified) and not incomplete:
+                baseline_status = "TRUSTED"
+            else:
+                baseline_status = "DRIFT"
+                drift = {"added": added, "removed": removed, "modified": modified}
+                findings.append(mk(
+                    ".", "DRIFT-001", "BASELINE", "HIGH",
+                    "Pinned skill changed since approval (added=%d, modified=%d, removed=%d)"
+                    % (len(added), len(modified), len(removed)),
+                    "baseline",
+                ))
+        else:
+            baseline_status = "UNPINNED"
+
+    # Compute verdict BEFORE display min_severity filtering so security gates never weaken!
+    raw_verdict = verdict_from_findings(findings, incomplete=incomplete)
     score = sum(SEV_SCORE[x["severity"]] for x in findings)
-    verdict = verdict_from_findings(findings, incomplete=incomplete)
     findings.sort(key=lambda x: (SEV_ORDER[x["severity"]], x["file"], x["rule"]))
+    cutoff = SEV_ORDER.get(min_severity, 3)
+    shown_findings = [f for f in findings if SEV_ORDER[f["severity"]] <= cutoff]
+
     return {
         "version": VERSION,
         "context": context,
         "name": defang(name, 120),
         "path": defang(abs_target, 300),
         "score": score,
-        "verdict": verdict,
+        "verdict": raw_verdict,
+        "baseline_status": baseline_status,
+        "drift": drift,
         "incomplete": incomplete,
         "errors": errors,
-        "findings": findings,
+        "findings": shown_findings,
+        "total_findings": len(findings),
         "files": files_meta,
     }
 
 
-# ---------------------------- output ----------------------------
+# ---------------------------- Output Renderers ----------------------------
 
 C = {"CRITICAL": "\033[91m", "HIGH": "\033[93m", "MEDIUM": "\033[96m",
-     "LOW": "\033[90m", "CLEAN": "\033[92m", "END": "\033[0m"}
+     "LOW": "\033[90m", "CLEAN": "\033[92m", "TRUSTED": "\033[92m", "END": "\033[0m"}
 
 
 def col(s, sev):
@@ -1141,11 +1831,80 @@ def col(s, sev):
 
 def redact_report(rep):
     out = dict(rep)
-    out["findings"] = [
-        {k: ("" if k == "sample" else v) for k, v in f.items()}
-        for f in rep["findings"]
-    ]
+    out["findings"] = [{k: ("" if k == "sample" else v) for k, v in f.items()} for f in rep["findings"]]
     return out
+
+
+def to_markdown(rep, redact=False):
+    lines = [
+        "### SkillGuard v%s — `%s` (%s)" % (VERSION, rep["name"], rep["verdict"]),
+        "",
+        "- **Path:** `%s`" % rep["path"],
+        "- **Files scanned:** %d%s" % (len(rep["files"]), " (INCOMPLETE)" if rep.get("incomplete") else ""),
+        "- **Score:** %d | **Findings:** %d" % (rep["score"], rep.get("total_findings", len(rep["findings"]))),
+    ]
+    if rep.get("baseline_status"):
+        lines.append("- **Baseline:** `%s`" % rep["baseline_status"])
+    lines.append("")
+    if not rep["findings"]:
+        lines.append("No suspicious patterns found.")
+    else:
+        lines.append("| Severity | Rule | File | Description |")
+        lines.append("|---|---|---|---|")
+        for f in rep["findings"]:
+            loc = f["file"] + (":%d" % f["line"] if f.get("line") else "")
+            desc = defang(f["desc"], 160).replace("|", "\\|")
+            lines.append("| %s | `%s` | `%s` | %s |" % (f["severity"], f["rule"], loc, desc))
+    return "\n".join(lines)
+
+
+def _sarif_level(sev):
+    return {"CRITICAL": "error", "HIGH": "error", "MEDIUM": "warning", "LOW": "note"}.get(sev, "warning")
+
+
+def to_sarif(reps, redact=False):
+    rules_seen = {}
+    results = []
+    for rep in reps:
+        base = rep["name"]
+        for f in rep["findings"]:
+            rid = f["rule"]
+            if rid not in rules_seen:
+                rules_seen[rid] = {
+                    "id": rid,
+                    "shortDescription": {"text": defang(f["desc"], 200)},
+                    "properties": {"category": f["category"], "severity": f["severity"]},
+                }
+            msg = defang(f["desc"], 200)
+            if f.get("sample") and not redact:
+                msg += " | [UNTRUSTED] " + defang(f["sample"], 120)
+            region = {"startLine": int(f["line"])} if f.get("line") else {"startLine": 1}
+            results.append({
+                "ruleId": rid,
+                "level": _sarif_level(f["severity"]),
+                "message": {"text": msg},
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": "%s/%s" % (base, f["file"])},
+                        "region": region,
+                    }
+                }],
+            })
+    return {
+        "version": "2.1.0",
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "SkillGuard",
+                    "version": VERSION,
+                    "informationUri": "https://github.com/G0403H/skillguard",
+                    "rules": list(rules_seen.values()),
+                }
+            },
+            "results": results,
+        }],
+    }
 
 
 def print_report(rep, verbose=True, redact=False):
@@ -1156,7 +1915,11 @@ def print_report(rep, verbose=True, redact=False):
     print("Path    : %s" % defang(rep["path"], 300))
     print("Files   : %d scanned%s" % (len(rep["files"]), " (INCOMPLETE)" if rep.get("incomplete") else ""))
     print("Findings: %d   Score: %d" % (len(rep["findings"]), rep["score"]))
-    print("VERDICT : %s" % col(rep["verdict"], rep["verdict"]))
+    label = rep["baseline_status"] if rep.get("baseline_status") == "TRUSTED" else rep["verdict"]
+    print("VERDICT : %s" % col(label, label))
+    if rep.get("drift"):
+        d = rep["drift"]
+        print("DRIFT   : +%d added, ~%d modified, -%d removed" % (len(d["added"]), len(d["modified"]), len(d["removed"])))
     print("-" * 72)
     if not rep["findings"]:
         print("No suspicious patterns found.")
@@ -1176,7 +1939,9 @@ def print_report(rep, verbose=True, redact=False):
             print("[NOTE] %s: %s" % (defang(m["file"], 200), defang(note, 160)))
     print("-" * 72)
     v = rep["verdict"]
-    if v == "CLEAN" and not rep.get("incomplete"):
+    if rep.get("baseline_status") == "TRUSTED":
+        print("Recommendation: matches pinned SHA-256 baseline (unchanged).")
+    elif v == "CLEAN" and not rep.get("incomplete"):
         print("Recommendation: safe to install.")
     elif v in ("LOW", "MEDIUM") and not rep.get("incomplete"):
         print("Recommendation: review findings, then install or sanitize.")
@@ -1205,7 +1970,6 @@ def quarantine_skill(target, qdir, rep):
 def _is_strip_candidate(finding):
     if finding["severity"] in ("HIGH", "CRITICAL"):
         return True
-    # Also strip MEDIUM prompt-injection files (e.g. INJ-006/008/009 hooks)
     if finding["category"] == "PROMPT_INJECTION" and finding["severity"] == "MEDIUM":
         return True
     return False
@@ -1229,9 +1993,7 @@ def safe_install(src, dest, qdir, force=False, ignore_rules=None):
     backup_dir = None
 
     try:
-        # Copy WITHOUT dereferencing symlinks so host secrets are never copied into staging
         shutil.copytree(src_abs, stage_dir, symlinks=True, dirs_exist_ok=True)
-        # Remove any external or dangling symlinks from staging before scanning
         stage_real = os.path.realpath(stage_dir)
         for dp, dns, fns in os.walk(stage_dir, followlinks=False):
             for entry in list(fns) + list(dns):
@@ -1244,9 +2006,11 @@ def safe_install(src, dest, qdir, force=False, ignore_rules=None):
                         with open(os.path.join(qroot, "removed_symlinks.log"), "a", encoding="utf-8") as lf:
                             lf.write("%s -> %s\n" % (rel, os.readlink(ep)))
                         os.unlink(ep)
+                        if entry in dns:
+                            dns.remove(entry)
                         moved.append(rel + " (symlink)")
 
-        rep_before = scan_skill(stage_dir, ignore_rules=ignore_rules)
+        rep_before = scan_skill(stage_dir, ignore_rules=ignore_rules, context="strict")
         flagged = sorted({f["file"] for f in rep_before["findings"] if _is_strip_candidate(f)})
         for rel in flagged:
             p = os.path.join(stage_dir, rel.replace("/", os.sep))
@@ -1256,8 +2020,7 @@ def safe_install(src, dest, qdir, force=False, ignore_rules=None):
                 shutil.move(p, qdest)
                 moved.append(rel)
 
-        # Re-scan sanitized staging directory before moving to live dest
-        rep_after = scan_skill(stage_dir, ignore_rules=ignore_rules)
+        rep_after = scan_skill(stage_dir, ignore_rules=ignore_rules, context="strict")
         if rep_after["verdict"] in ("HIGH", "CRITICAL") or rep_after["incomplete"]:
             os.makedirs(qroot, exist_ok=True)
             report_path = os.path.join(qroot, "SKILLGUARD_REPORT.json")
@@ -1265,7 +2028,6 @@ def safe_install(src, dest, qdir, force=False, ignore_rules=None):
                 json.dump({"before": rep_before, "after": rep_after, "quarantined_files": moved}, fh, indent=2, ensure_ascii=False)
             return rep_after, moved, report_path, False
 
-        # Ensure report lives in qdir (outside dest) so re-audits never hit saved trojan samples
         report_path = None
         if moved or rep_before["findings"]:
             os.makedirs(qroot, exist_ok=True)
@@ -1302,7 +2064,6 @@ def find_skills(root):
         lower_files = {f.lower() for f in filenames}
         is_skill = "skill.md" in lower_files or "skill.json" in lower_files
         if not is_skill and "manifest.json" in lower_files:
-            # Skip Chrome/web extensions that carry manifest_version
             mp = os.path.join(dirpath, next(f for f in filenames if f.lower() == "manifest.json"))
             try:
                 with open(mp, "r", encoding="utf-8", errors="replace") as fh:
@@ -1318,27 +2079,79 @@ def find_skills(root):
     return sorted(out), sorted(loose_files)
 
 
+def discover_installed_roots(home=None):
+    base = home or os.path.expanduser("~")
+    found = []
+    for rel_pat, label in AUTO_SKILL_ROOTS:
+        p = os.path.join(base, *rel_pat.lstrip("~/").split("/"))
+        if os.path.isdir(p):
+            found.append((os.path.abspath(p), label))
+    return found
+
+
+def _render_output(reps, fmt, redact=False, audit_header=None):
+    out_reps = [redact_report(r) for r in reps] if redact else reps
+    if fmt == "json":
+        payload = out_reps[0] if (audit_header is None and len(out_reps) == 1) else out_reps
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    elif fmt == "sarif":
+        print(json.dumps(to_sarif(out_reps, redact=redact), indent=2, ensure_ascii=False))
+    elif fmt == "markdown":
+        print("\n\n".join(to_markdown(r, redact=redact) for r in out_reps))
+    else:
+        if audit_header:
+            print("=" * 72)
+            print(audit_header)
+            print("=" * 72)
+            print("%-34s %-9s %-9s %5s  %s" % ("SKILL", "VERDICT", "BASELINE", "SCORE", "FINDINGS"))
+            for r in reps:
+                bs = r.get("baseline_status") or "-"
+                print("%-34s %-9s %-9s %5d  %d" % (
+                    defang(r["name"], 34), r["verdict"], bs, r["score"], len(r["findings"])
+                ))
+            bad = [
+                r for r in reps
+                if r.get("baseline_status") != "TRUSTED"
+                and (r["verdict"] in ("HIGH", "CRITICAL") or r.get("incomplete"))
+            ]
+            if bad:
+                print("-" * 72)
+                for r in bad:
+                    print_report(r, verbose=False, redact=redact)
+        else:
+            for r in reps:
+                print_report(r, redact=redact)
+
+
+def _add_common_flags(p, with_context=True):
+    p.add_argument("--json", action="store_true", help="Shorthand for --format json")
+    p.add_argument("--format", choices=("text", "json", "markdown", "sarif"), default="text")
+    p.add_argument("--redact", action="store_true", help="Omit raw untrusted sample snippets")
+    p.add_argument("--min-severity", choices=("LOW", "MEDIUM", "HIGH", "CRITICAL"), default="LOW")
+    p.add_argument("--ignore-rule", action="append", default=[], help="Ignore specific rule ID (repeatable)")
+    if with_context:
+        p.add_argument("--context", choices=("strict", "docs"), default="strict",
+                       help="Downgrade non-command keyword mentions in reference docs when 'docs'")
+
+
 def main():
     ap = argparse.ArgumentParser(description="SkillGuard v%s - anti-trojan skill scanner" % VERSION)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p1 = sub.add_parser("scan")
     p1.add_argument("path")
-    p1.add_argument("--json", action="store_true")
-    p1.add_argument("--redact", action="store_true", help="Omit raw untrusted sample snippets from output")
+    _add_common_flags(p1, with_context=True)
     p1.add_argument("--quarantine", action="store_true")
     p1.add_argument("--qdir", default=None)
-    p1.add_argument("--context", choices=("strict", "docs"), default="strict",
-                    help="Downgrade non-command keyword mentions in reference .md/.rst/.txt docs when 'docs'")
-    p1.add_argument("--ignore-rule", action="append", default=[], help="Ignore specific rule ID (repeatable)")
+    p1.add_argument("--baseline", default=None, help="Path to external SHA-256 baseline JSON")
     p1.add_argument("--allow-ignore-file", action="store_true", help="Honor local .skillguardignore (trusted repos only)")
 
     p2 = sub.add_parser("audit")
-    p2.add_argument("root")
-    p2.add_argument("--json", action="store_true")
-    p2.add_argument("--redact", action="store_true")
-    p2.add_argument("--context", choices=("strict", "docs"), default="strict")
-    p2.add_argument("--ignore-rule", action="append", default=[])
+    p2.add_argument("root", nargs="?", default=None, help="Root directory containing installed skills")
+    p2.add_argument("--auto", action="store_true", help="Auto-discover installed skill roots on this machine")
+    _add_common_flags(p2, with_context=True)
+    p2.add_argument("--baseline", default=None, help="Path to external SHA-256 baseline JSON")
+    p2.add_argument("--update-baseline", action="store_true", help="Record scanned CLEAN/LOW skills into --baseline")
     p2.add_argument("--allow-ignore-file", action="store_true")
 
     p3 = sub.add_parser("safe-install")
@@ -1346,50 +2159,119 @@ def main():
     p3.add_argument("dest")
     p3.add_argument("--qdir", default=None)
     p3.add_argument("--force", action="store_true", help="Replace existing destination directory")
-    p3.add_argument("--json", action="store_true")
-    p3.add_argument("--redact", action="store_true")
-    p3.add_argument("--ignore-rule", action="append", default=[])
+    _add_common_flags(p3, with_context=False)
+
+    p4 = sub.add_parser("baseline")
+    p4.add_argument("action", choices=("add", "list", "remove", "check"))
+    p4.add_argument("target", nargs="?", default=None)
+    p4.add_argument("--baseline", default=DEFAULT_BASELINE)
 
     a = ap.parse_args()
+    fmt = "json" if getattr(a, "json", False) else getattr(a, "format", "text")
     ignore_rules = {r.upper() for r in getattr(a, "ignore_rule", [])}
 
     try:
+        if a.cmd == "baseline":
+            bpath = a.baseline
+            bdata = load_baseline(bpath)
+            if a.action == "list":
+                print(json.dumps(
+                    {k: {"name": v.get("name"), "pinned_at": v.get("pinned_at"), "files": len(v.get("files", {}))}
+                     for k, v in bdata["skills"].items()},
+                    indent=2, ensure_ascii=False,
+                ))
+                return EXIT_CLEAN
+            if not a.target:
+                raise ValueError("target path is required for baseline %s" % a.action)
+            abs_t = os.path.abspath(a.target)
+            key = os.path.normcase(abs_t)
+            if a.action == "remove":
+                removed = bdata["skills"].pop(key, None) is not None
+                save_baseline(bpath, bdata)
+                print("Removed" if removed else "Not found", abs_t)
+                return EXIT_CLEAN if removed else EXIT_ERROR
+            if a.action == "add":
+                if not os.path.exists(abs_t):
+                    raise FileNotFoundError("Target does not exist: %s" % abs_t)
+                bdata["skills"][key] = {
+                    "name": os.path.basename(abs_t),
+                    "path": abs_t,
+                    "pinned_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "files": compute_skill_manifest(abs_t),
+                }
+                save_baseline(bpath, bdata)
+                print("Pinned %s (%d files) -> %s" % (abs_t, len(bdata["skills"][key]["files"]), bpath))
+                return EXIT_CLEAN
+            if a.action == "check":
+                rep = scan_skill(abs_t, baseline=bdata)
+                print_report(rep, verbose=False)
+                return exit_code_for_report(rep)
+
         if a.cmd == "scan":
-            rep = scan_skill(a.path, ignore_rules=ignore_rules, allow_ignore_file=a.allow_ignore_file, context=a.context)
-            out_rep = redact_report(rep) if a.redact else rep
-            if a.json:
-                print(json.dumps(out_rep, indent=2, ensure_ascii=False))
-            else:
-                print_report(rep, redact=a.redact)
+            bl = load_baseline(a.baseline) if a.baseline else None
+            rep = scan_skill(
+                a.path, ignore_rules=ignore_rules, allow_ignore_file=a.allow_ignore_file,
+                context=a.context, baseline=bl, min_severity=a.min_severity,
+            )
+            _render_output([rep], fmt, redact=a.redact)
             if a.quarantine:
                 qdir = a.qdir or os.path.join(os.path.dirname(os.path.abspath(a.path)), "skillguard_quarantine")
+                out_rep = redact_report(rep) if a.redact else rep
                 dest, report_path = quarantine_skill(a.path, qdir, out_rep)
                 print("Quarantined -> %s (report: %s)" % (dest, report_path))
             return exit_code_for_report(rep)
 
         if a.cmd == "audit":
-            if not os.path.isdir(a.root):
-                raise FileNotFoundError("Audit root directory does not exist: %s" % a.root)
-            skills, loose = find_skills(os.path.abspath(a.root))
-            reps = [scan_skill(s, ignore_rules=ignore_rules, allow_ignore_file=a.allow_ignore_file, context=a.context) for s in skills]
-            for lf in loose:
-                reps.append(scan_skill(lf, ignore_rules=ignore_rules, context=a.context))
-            out_reps = [redact_report(r) for r in reps] if a.redact else reps
-            if a.json:
-                print(json.dumps(out_reps, indent=2, ensure_ascii=False))
+            if not a.auto and not a.root:
+                raise ValueError("Specify <skills_root> or pass --auto")
+            roots = []
+            if a.auto:
+                roots = [p for p, _ in discover_installed_roots()]
             else:
-                reps.sort(key=lambda r: (SEV_ORDER.get(r["verdict"], 4), -r["score"]))
-                print("=" * 72)
-                print("SKILLGUARD AUDIT - %d item(s) under %s" % (len(reps), defang(a.root, 200)))
-                print("=" * 72)
-                print("%-38s %-9s %6s  %s" % ("SKILL", "VERDICT", "SCORE", "FINDINGS"))
-                for r in reps:
-                    print("%-38s %-9s %6d  %d" % (defang(r["name"], 38), r["verdict"], r["score"], len(r["findings"])))
-                bad = [r for r in reps if r["verdict"] in ("HIGH", "CRITICAL") or r.get("incomplete")]
-                if bad:
-                    print("-" * 72)
-                    for r in bad:
-                        print_report(r, verbose=False, redact=a.redact)
+                if not os.path.isdir(a.root):
+                    raise FileNotFoundError("Audit root directory does not exist: %s" % a.root)
+                roots = [os.path.abspath(a.root)]
+
+            bl = load_baseline(a.baseline) if a.baseline else None
+            reps = []
+            for r in roots:
+                skills, loose = find_skills(r)
+                for s in skills:
+                    reps.append(scan_skill(
+                        s, ignore_rules=ignore_rules, allow_ignore_file=a.allow_ignore_file,
+                        context=a.context, baseline=bl, min_severity=a.min_severity,
+                    ))
+                for lf in loose:
+                    reps.append(scan_skill(
+                        lf, ignore_rules=ignore_rules, context=a.context,
+                        baseline=bl, min_severity=a.min_severity,
+                    ))
+
+            if a.update_baseline:
+                bpath = a.baseline or DEFAULT_BASELINE
+                bdata = load_baseline(bpath)
+                pinned = 0
+                for rep in reps:
+                    if rep["verdict"] in ("CLEAN", "LOW") and not rep.get("incomplete"):
+                        key = os.path.normcase(os.path.abspath(rep["path"]))
+                        bdata["skills"][key] = {
+                            "name": rep["name"],
+                            "path": rep["path"],
+                            "pinned_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                            "files": compute_skill_manifest(rep["path"]),
+                        }
+                        pinned += 1
+                save_baseline(bpath, bdata)
+                if fmt == "text":
+                    print("Updated baseline (%d CLEAN/LOW items pinned) -> %s" % (pinned, bpath))
+
+            reps.sort(key=lambda r: (
+                1 if r.get("baseline_status") == "TRUSTED" else 0,
+                SEV_ORDER.get(r["verdict"], 4),
+                -r["score"],
+            ))
+            header = "SKILLGUARD AUDIT v%s - %d item(s) across %d root(s)" % (VERSION, len(reps), len(roots))
+            _render_output(reps, fmt, redact=a.redact, audit_header=header)
             codes = [exit_code_for_report(r) for r in reps]
             if EXIT_ERROR in codes:
                 return EXIT_ERROR
@@ -1408,7 +2290,7 @@ def main():
             out_rep["installed"] = installed
             out_rep["report_path"] = report_path
             out_rep["quarantined_files"] = moved
-            if a.json:
+            if fmt == "json":
                 print(json.dumps(out_rep, indent=2, ensure_ascii=False))
             else:
                 status = "Safe-installed" if installed else "ABORTED safe-install (dest NOT modified)"
