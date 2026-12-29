@@ -1,19 +1,30 @@
 # SkillGuard — Anti-Trojan Scanner for AI-Agent Skills
 
-![Version](https://img.shields.io/badge/version-2.1.0-blue)
+![Version](https://img.shields.io/badge/version-2.1.1-blue)
 ![Python](https://img.shields.io/badge/python-3.10%2B%20(stdlib%20only)-3776AB)
 ![Checks](https://img.shields.io/badge/checks-93%20%2F%2012%20categories-orange)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 > **EN:** Zero-dependency (Python 3 stdlib) static security scanner for AI-agent skills with a **Python AST de-obfuscation & taint engine**, structured `package.json` / `mcp.json` / hooks parsing, **cross-file trojan correlation**, SVG active-script checks, installed-skill auto-discovery (`audit --auto`), **SHA-256 baseline drift pinning**, recursive BFS decoding (base64/UTF-16LE, gzip/zlib inside base64, hex/unicode/octal, URL, ROT13, reverse), homoglyph & line-continuation normalization, low false positives, SARIF/Markdown/JSON output, `--redact`, staged `safe-install`, and fail-closed exit codes (`0`/`1`/`2`/`3`).
 
-Статический сканер и скил-защита **v2.1.0** для AI-агентов (**OpenClaw / Claude Code / Codex / Gemini / Copilot / Cursor / Atomic Chat**), который:
+Статический сканер и скил-защита **v2.1.1** для AI-агентов (**OpenClaw / Claude Code / Codex / Gemini / Copilot / Cursor / Atomic Chat**), который:
 
 1. **Блокирует троянизированные сторонние скилы ДО чтения и установки.**
 2. **Сканирует все уже установленные скилы** одной командой (`audit --auto`) с минимальным шумом и фиксацией доверенных хэшей (**baseline + drift detection**).
 3. Работает без единой внешней зависимости — только стандартная библиотека Python 3.
 
 ---
+
+## Что нового в v2.1.1
+
+- **6 исправлений по регрессионному аудиту CLI (все 7 новых проверок в `tests/test_skillguard_cli.py`):**
+  - **P0 — `safe-install` больше не ставит пустой или сломанный скил:** если в процессе карантина удалена исходная точка входа (`SKILL.md`, `skill.json`, non-extension `manifest.json`) или в папке не осталось ни одного обычного файла, установка **прерывается** (`installed: false`, `abort_reason`, exit `2`), `dest` не создаётся и не меняется.
+  - **P0 — `--redact` теперь применяется и к сохранённому отчёту `safe-install`:** оба раздела (`before` и `after`) в `SKILLGUARD_REPORT.json` редактируются до записи на диск.
+  - **P1 — Единый обход файлов для `baseline` / `scan` / `audit`:** общий helper `_prune_walk_dirs` одинаково пропускает `.git/objects/` (сохраняя `.git/hooks/`), устраняя ложный `DRIFT` сразу после `baseline add` неизменённого Git-репозитория.
+  - **P1 — Чистый stdout для `--quarantine` и `--update-baseline`:** служебные сообщения (`Quarantined -> ...`, `Updated baseline ...`) выводятся в `stderr`, поэтому `scan --quarantine --json` / `--format sarif` всегда отдаёт валидный документ.
+  - **P1 — Корректный SARIF URI для одиночного файла:** `guide.md` больше не превращается в `guide.md/guide.md` (явное поле `target_type: "file" | "dir"`).
+  - **P2 — Честный вывод `--min-severity`:** в `text` и `markdown` (и таблице `audit`) указывается число скрытых находок вместо вводящего в заблуждение `"No suspicious patterns found."`.
+- **Чистый `SKILL.md` и минимальный установочный архив:** убрана литеральная сигнатура из формулировки правила в `SKILL.md` (`CLEAN`, `0` находок). В релиз `v2.1.1` добавлен минимальный архив `skillguard-v2.1.1-minimal.zip` (`scan_skill.py`, `SKILL.md`, `LICENSE`) без документации и red-team тестов (при self-scan: только `35` совпадений в самих определениях правил `scan_skill.py`, вместо `86` по полному репозиторию).
 
 ## Что нового в v2.1.0
 
@@ -60,13 +71,19 @@
 ## Установка
 
 ```bash
-# Как скил для AI-агента (OpenClaw / Claude Code / Gemini / Codex)
+# Вариант 1 (рекомендуется для установки как скил): минимальный архив из GitHub Release
+# Содержит только scan_skill.py, SKILL.md и LICENSE — без red-team тестов и README.
+# Сверьте SHA-256 с прикреплённым SHA256SUMS.txt перед первым запуском!
+
+# Вариант 2: клонирование репозитория (как скил для AI-агента)
 git clone https://github.com/G0403H/skillguard.git ~/.openclaw/skills/skillguard
 
 # Или как автономный CLI
 git clone https://github.com/G0403H/skillguard.git && cd skillguard
 python3 scan_skill.py --help
 ```
+
+> **Примечание о self-scan:** при запуске `audit --auto` на папке, куда установлен сам SkillGuard, сканер намеренно **не исключает** собственную директорию из анализа и найдёт паттерны правил внутри `scan_skill.py` (`35` совпадений в минимальном архиве; в полном репозитории с `README.md` и red-team тестами — `86+`). Чтобы убедиться, что установленный экземпляр не подменён, сверяйте SHA-256 `scan_skill.py` с файлом `SHA256SUMS.txt` из релиза или закрепляйте его через `baseline add`.
 
 *(На Windows используйте `python3` или проверенный путь к Python 3, не пустую заглушку Microsoft Store.)*
 
@@ -165,10 +182,10 @@ flowchart LR
 
 ## Проверка целостности `scan_skill.py`
 
-Актуальный SHA-256 `scan_skill.py` (`v2.1.0`):
+Актуальный SHA-256 `scan_skill.py` (`v2.1.1`):
 
 ```text
-49b2f64eec325b37ca8362616b0ffb0cc899bdadcec43274c705c30c0b22bbc3
+97fb581a14b82d2366002f0f756ae4a02a420702cf86635532b18d7126a3fb83
 ```
 
 ```powershell
@@ -185,7 +202,7 @@ sha256sum scan_skill.py
 
 ## Тесты и CI
 
-34 автотеста (stdlib `unittest`) проверяют AST-деобфускацию и taint-цепочки, межфайловую корреляцию (включая дедупликацию `CORR-001`), JSON-конфиги и SVG, `audit --auto` и параллельный `audit --jobs`, soundness pre-фильтрации (`RULE_PREFILTERS`), пропуск `.git/objects` при скане `.git/hooks`, baseline/drift, SARIF/Markdown, `--min-severity`, `--context docs`, снижение ложных срабатываний, red-team обходы, symlink'и, архивы, `safe-install`, а также актуальность SHA-256 и числа правил:
+41 автотест (stdlib `unittest`: 34 в `tests/test_scan_skill.py` + 7 CLI-регрессий в `tests/test_skillguard_cli.py`) проверяют AST-деобфускацию и taint-цепочки, межфайловую корреляцию (включая дедупликацию `CORR-001`), JSON-конфиги и SVG, `audit --auto` и параллельный `audit --jobs` (включая 44-файловый прогон), soundness pre-фильтрации (`RULE_PREFILTERS`), пропуск `.git/objects` при скане `.git/hooks` и согласованность с `baseline`, SARIF для одиночных файлов и каталогов, `stderr`-разделение при `--quarantine --json`, защиту точки входа и `--redact` отчётов в `safe-install`, отображение скрытых находок при `--min-severity`, `--context docs`, снижение ложных срабатываний, red-team обходы, symlink'и, архивы, а также актуальность SHA-256 и числа правил:
 
 ```bash
 python3 -B -m unittest discover -s tests -v

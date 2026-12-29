@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""SkillGuard v2.1.0 - Anti-Trojan scanner for AI-agent skills.
+"""SkillGuard v2.1.1 - Anti-Trojan scanner for AI-agent skills.
 
 Static, AST-aware, decode-aware, cross-file security scanner (Python 3 stdlib
 only) built to catch trojanized third-party AI-agent skills BEFORE reading,
@@ -74,7 +74,7 @@ import zipfile
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 MAX_FILE_SIZE = 5 * 1024 * 1024
 MAX_DECOMPRESSED = 1 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 10 * 1024 * 1024
@@ -1797,15 +1797,60 @@ def save_baseline(path, data):
         json.dump(data, fh, indent=2, ensure_ascii=False, sort_keys=True)
 
 
+def _prune_walk_dirs(dirpath, dirnames):
+    """Skip binary git object stores consistently across scan, audit, and baseline (keep .git/hooks)."""
+    if os.path.basename(dirpath) == ".git" and "objects" in dirnames:
+        dirnames.remove("objects")
+
+
+def _is_skill_manifest_file(dirpath, filename):
+    low = filename.lower()
+    if low in ("skill.md", "skill.json"):
+        return True
+    if low == "manifest.json":
+        mp = os.path.join(dirpath, filename)
+        try:
+            with open(mp, "r", encoding="utf-8", errors="replace") as fh:
+                return '"manifest_version"' not in fh.read(2048)
+        except OSError:
+            return True
+    return False
+
+
+def _find_skill_entry_points(root):
+    """Return sorted top-level entry-point filenames (SKILL.md/skill.json/non-extension manifest.json)."""
+    if not os.path.isdir(root):
+        return []
+    entries = []
+    for name in sorted(os.listdir(root)):
+        p = os.path.join(root, name)
+        if os.path.isfile(p) and not os.path.islink(p) and _is_skill_manifest_file(root, name):
+            entries.append(name)
+    return entries
+
+
+def _count_regular_files(root):
+    total = 0
+    for dp, dns, fns in os.walk(root, followlinks=False):
+        _prune_walk_dirs(dp, dns)
+        for fn in fns:
+            p = os.path.join(dp, fn)
+            if os.path.isfile(p) and not os.path.islink(p):
+                total += 1
+    return total
+
+
 def compute_skill_manifest(target):
-    """Return dict of {rel_path: sha256} for every regular file (never follows external symlinks)."""
+    """Return dict of {rel_path: sha256} using the exact same traversal rules as scan/audit."""
     abs_t = os.path.abspath(target)
+    if os.path.islink(abs_t) and not os.path.isdir(abs_t):
+        return {os.path.basename(abs_t): "SYMLINK:" + os.readlink(abs_t)}
     if os.path.isfile(abs_t):
         with open(abs_t, "rb") as fh:
             return {os.path.basename(abs_t): _sha256_bytes(fh.read())}
-    root_real = os.path.realpath(abs_t)
     manifest = {}
-    for dp, _, fns in os.walk(abs_t, followlinks=False):
+    for dp, dns, fns in os.walk(abs_t, followlinks=False):
+        _prune_walk_dirs(dp, dns)
         for fn in sorted(fns):
             p = os.path.join(dp, fn)
             rel = os.path.relpath(p, abs_t).replace(os.sep, "/")
@@ -1842,7 +1887,8 @@ def scan_skill(target, ignore_rules=None, allow_ignore_file=False, context="stri
     incomplete = False
     errors = []
 
-    if os.path.isfile(abs_target) or (os.path.islink(abs_target) and not os.path.isdir(abs_target)):
+    is_single_file = os.path.isfile(abs_target) or (os.path.islink(abs_target) and not os.path.isdir(abs_target))
+    if is_single_file:
         root = os.path.dirname(abs_target)
         root_real = os.path.realpath(root)
         f, m, inc, sigs, iref = scan_file_path(abs_target, root, root_real, ignore_rules, context=context)
@@ -1869,9 +1915,7 @@ def scan_skill(target, ignore_rules=None, allow_ignore_file=False, context="stri
                                    "EVA-006", "EVASION", "HIGH", msg))
 
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=on_walk_error):
-            # Skip binary git object stores (keep .git/hooks scanned!)
-            if os.path.basename(dirpath) == ".git" and "objects" in dirnames:
-                dirnames.remove("objects")
+            _prune_walk_dirs(dirpath, dirnames)
             for dn in list(dirnames):
                 dp = os.path.join(dirpath, dn)
                 if os.path.islink(dp):
@@ -1940,6 +1984,7 @@ def scan_skill(target, ignore_rules=None, allow_ignore_file=False, context="stri
     return {
         "version": VERSION,
         "context": context,
+        "target_type": "file" if is_single_file else "dir",
         "name": defang(name, 120),
         "path": defang(abs_target, 300),
         "score": score,
@@ -1970,19 +2015,29 @@ def redact_report(rep):
     return out
 
 
+def _hidden_finding_count(rep):
+    total = rep.get("total_findings", len(rep["findings"]))
+    return total, max(0, total - len(rep["findings"]))
+
+
 def to_markdown(rep, redact=False):
+    total, hidden = _hidden_finding_count(rep)
+    findings_label = "%d shown (%d hidden below severity filter)" % (len(rep["findings"]), hidden) if hidden else str(total)
     lines = [
         "### SkillGuard v%s — `%s` (%s)" % (VERSION, rep["name"], rep["verdict"]),
         "",
         "- **Path:** `%s`" % rep["path"],
         "- **Files scanned:** %d%s" % (len(rep["files"]), " (INCOMPLETE)" if rep.get("incomplete") else ""),
-        "- **Score:** %d | **Findings:** %d" % (rep["score"], rep.get("total_findings", len(rep["findings"]))),
+        "- **Score:** %d | **Findings:** %s" % (rep["score"], findings_label),
     ]
     if rep.get("baseline_status"):
         lines.append("- **Baseline:** `%s`" % rep["baseline_status"])
     lines.append("")
     if not rep["findings"]:
-        lines.append("No suspicious patterns found.")
+        if hidden:
+            lines.append("No findings at or above the selected severity filter (%d lower-severity finding(s) hidden; verdict: **%s**)." % (hidden, rep["verdict"]))
+        else:
+            lines.append("No suspicious patterns found.")
     else:
         lines.append("| Severity | Rule | File | Description |")
         lines.append("|---|---|---|---|")
@@ -2002,6 +2057,9 @@ def to_sarif(reps, redact=False):
     results = []
     for rep in reps:
         base = rep["name"]
+        is_file = rep.get("target_type") == "file" or (
+            rep.get("target_type") is None and os.path.isfile(rep.get("path", ""))
+        )
         for f in rep["findings"]:
             rid = f["rule"]
             if rid not in rules_seen:
@@ -2014,13 +2072,18 @@ def to_sarif(reps, redact=False):
             if f.get("sample") and not redact:
                 msg += " | [UNTRUSTED] " + defang(f["sample"], 120)
             region = {"startLine": int(f["line"])} if f.get("line") else {"startLine": 1}
+            rel_file = f["file"]
+            if is_file:
+                uri = base if rel_file in ("", ".") else rel_file
+            else:
+                uri = base if rel_file in ("", ".") else "%s/%s" % (base, rel_file)
             results.append({
                 "ruleId": rid,
                 "level": _sarif_level(f["severity"]),
                 "message": {"text": msg},
                 "locations": [{
                     "physicalLocation": {
-                        "artifactLocation": {"uri": "%s/%s" % (base, f["file"])},
+                        "artifactLocation": {"uri": uri},
                         "region": region,
                     }
                 }],
@@ -2043,21 +2106,30 @@ def to_sarif(reps, redact=False):
 
 
 def print_report(rep, verbose=True, redact=False):
+    total, hidden = _hidden_finding_count(rep)
     print("=" * 72)
     print("SKILLGUARD  v%s  -  anti-trojan skill scanner" % VERSION)
     print("=" * 72)
     print("Skill   : %s" % defang(rep["name"], 120))
     print("Path    : %s" % defang(rep["path"], 300))
     print("Files   : %d scanned%s" % (len(rep["files"]), " (INCOMPLETE)" if rep.get("incomplete") else ""))
-    print("Findings: %d   Score: %d" % (len(rep["findings"]), rep["score"]))
+    if hidden:
+        print("Findings: %d shown (%d hidden below severity filter)   Score: %d" % (len(rep["findings"]), hidden, rep["score"]))
+    else:
+        print("Findings: %d   Score: %d" % (total, rep["score"]))
     label = rep["baseline_status"] if rep.get("baseline_status") == "TRUSTED" else rep["verdict"]
     print("VERDICT : %s" % col(label, label))
     if rep.get("drift"):
         d = rep["drift"]
         print("DRIFT   : +%d added, ~%d modified, -%d removed" % (len(d["added"]), len(d["modified"]), len(d["removed"])))
+    if rep.get("abort_reason"):
+        print("ABORT   : %s" % defang(rep["abort_reason"], 220))
     print("-" * 72)
     if not rep["findings"]:
-        print("No suspicious patterns found.")
+        if hidden:
+            print("No findings at or above the selected severity filter (%d lower-severity finding(s) hidden; verdict: %s)." % (hidden, rep["verdict"]))
+        else:
+            print("No suspicious patterns found.")
     for f in rep["findings"]:
         loc = f["file"] + (":%d" % f["line"] if f.get("line") else "")
         print("[%s] %-8s %s" % (col(f["severity"], f["severity"]), f["rule"], defang(loc, 260)))
@@ -2074,7 +2146,9 @@ def print_report(rep, verbose=True, redact=False):
             print("[NOTE] %s: %s" % (defang(m["file"], 200), defang(note, 160)))
     print("-" * 72)
     v = rep["verdict"]
-    if rep.get("baseline_status") == "TRUSTED":
+    if rep.get("abort_reason"):
+        print("Recommendation: install ABORTED — destination was NOT modified.")
+    elif rep.get("baseline_status") == "TRUSTED":
         print("Recommendation: matches pinned SHA-256 baseline (unchanged).")
     elif v == "CLEAN" and not rep.get("incomplete"):
         print("Recommendation: safe to install.")
@@ -2110,7 +2184,17 @@ def _is_strip_candidate(finding):
     return False
 
 
-def safe_install(src, dest, qdir, force=False, ignore_rules=None):
+def _write_install_report(qroot, rep_before, rep_after, moved, redact=False):
+    os.makedirs(qroot, exist_ok=True)
+    report_path = os.path.join(qroot, "SKILLGUARD_REPORT.json")
+    out_before = redact_report(rep_before) if redact else rep_before
+    out_after = redact_report(rep_after) if redact else rep_after
+    with open(report_path, "w", encoding="utf-8") as fh:
+        json.dump({"before": out_before, "after": out_after, "quarantined_files": moved}, fh, indent=2, ensure_ascii=False)
+    return report_path
+
+
+def safe_install(src, dest, qdir, force=False, ignore_rules=None, redact=False):
     src_abs = os.path.abspath(src)
     dest_abs = os.path.abspath(dest)
     if not os.path.isdir(src_abs):
@@ -2129,6 +2213,9 @@ def safe_install(src, dest, qdir, force=False, ignore_rules=None):
 
     try:
         shutil.copytree(src_abs, stage_dir, symlinks=True, dirs_exist_ok=True)
+        entry_points_before = _find_skill_entry_points(stage_dir)
+        files_before_count = _count_regular_files(stage_dir)
+
         stage_real = os.path.realpath(stage_dir)
         for dp, dns, fns in os.walk(stage_dir, followlinks=False):
             for entry in list(fns) + list(dns):
@@ -2156,19 +2243,27 @@ def safe_install(src, dest, qdir, force=False, ignore_rules=None):
                 moved.append(rel)
 
         rep_after = scan_skill(stage_dir, ignore_rules=ignore_rules, context="strict")
+        entry_points_after = _find_skill_entry_points(stage_dir)
+        missing_entries = sorted(set(entry_points_before) - set(entry_points_after))
+        remaining_files = _count_regular_files(stage_dir)
+
+        abort_reason = None
         if rep_after["verdict"] in ("HIGH", "CRITICAL") or rep_after["incomplete"]:
-            os.makedirs(qroot, exist_ok=True)
-            report_path = os.path.join(qroot, "SKILLGUARD_REPORT.json")
-            with open(report_path, "w", encoding="utf-8") as fh:
-                json.dump({"before": rep_before, "after": rep_after, "quarantined_files": moved}, fh, indent=2, ensure_ascii=False)
+            abort_reason = "Residual HIGH/CRITICAL findings or incomplete scan remain after quarantine"
+        elif missing_entries:
+            abort_reason = "Required skill entry point(s) removed during quarantine: %s" % ", ".join(missing_entries)
+        elif files_before_count > 0 and remaining_files == 0:
+            abort_reason = "No regular files remain in skill after quarantine"
+
+        if abort_reason:
+            rep_after["abort_reason"] = abort_reason
+            rep_after["errors"] = list(rep_after.get("errors", [])) + [abort_reason]
+            report_path = _write_install_report(qroot, rep_before, rep_after, moved, redact=redact)
             return rep_after, moved, report_path, False
 
         report_path = None
         if moved or rep_before["findings"]:
-            os.makedirs(qroot, exist_ok=True)
-            report_path = os.path.join(qroot, "SKILLGUARD_REPORT.json")
-            with open(report_path, "w", encoding="utf-8") as fh:
-                json.dump({"before": rep_before, "after": rep_after, "quarantined_files": moved}, fh, indent=2, ensure_ascii=False)
+            report_path = _write_install_report(qroot, rep_before, rep_after, moved, redact=redact)
 
         if os.path.exists(dest_abs):
             backup_dir = tempfile.mkdtemp(prefix=".skillguard_bak_", dir=dest_parent)
@@ -2196,15 +2291,7 @@ def find_skills(root):
     out = []
     loose_files = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        lower_files = {f.lower() for f in filenames}
-        is_skill = "skill.md" in lower_files or "skill.json" in lower_files
-        if not is_skill and "manifest.json" in lower_files:
-            mp = os.path.join(dirpath, next(f for f in filenames if f.lower() == "manifest.json"))
-            try:
-                with open(mp, "r", encoding="utf-8", errors="replace") as fh:
-                    is_skill = '"manifest_version"' not in fh.read(2048)
-            except OSError:
-                is_skill = True
+        is_skill = any(_is_skill_manifest_file(dirpath, f) for f in filenames)
         if is_skill:
             out.append(dirpath)
             dirnames[:] = []
@@ -2241,8 +2328,10 @@ def _render_output(reps, fmt, redact=False, audit_header=None):
             print("%-34s %-9s %-9s %5s  %s" % ("SKILL", "VERDICT", "BASELINE", "SCORE", "FINDINGS"))
             for r in reps:
                 bs = r.get("baseline_status") or "-"
-                print("%-34s %-9s %-9s %5d  %d" % (
-                    defang(r["name"], 34), r["verdict"], bs, r["score"], len(r["findings"])
+                total, hidden = _hidden_finding_count(r)
+                f_col = "%d/%d" % (len(r["findings"]), total) if hidden else str(total)
+                print("%-34s %-9s %-9s %5d  %s" % (
+                    defang(r["name"], 34), r["verdict"], bs, r["score"], f_col
                 ))
             bad = [
                 r for r in reps
@@ -2281,13 +2370,14 @@ def audit_targets(targets, ignore_rules=None, allow_ignore_file=False, context="
         if not os.path.lexists(abs_t):
             raise FileNotFoundError("Target does not exist: %s" % abs_t)
         st = {
-            "name": "", "abs_target": abs_t, "findings": [], "files_meta": [],
+            "name": "", "abs_target": abs_t, "target_type": "dir", "findings": [], "files_meta": [],
             "file_signals": {}, "instruction_texts": {}, "incomplete": False, "errors": [],
         }
         skill_state[idx] = st
         if os.path.isfile(abs_t) or (os.path.islink(abs_t) and not os.path.isdir(abs_t)):
             root = os.path.dirname(abs_t)
             root_real = os.path.realpath(root)
+            st["target_type"] = "file"
             st["name"] = os.path.basename(abs_t)
             try:
                 sz = os.path.getsize(abs_t)
@@ -2310,8 +2400,7 @@ def audit_targets(targets, ignore_rules=None, allow_ignore_file=False, context="
                         "EVA-006", "EVASION", "HIGH", msg))
 
             for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=on_walk_error):
-                if os.path.basename(dirpath) == ".git" and "objects" in dirnames:
-                    dirnames.remove("objects")
+                _prune_walk_dirs(dirpath, dirnames)
                 for dn in list(dirnames):
                     dp = os.path.join(dirpath, dn)
                     if os.path.islink(dp):
@@ -2404,6 +2493,7 @@ def audit_targets(targets, ignore_rules=None, allow_ignore_file=False, context="
         reps.append({
             "version": VERSION,
             "context": context,
+            "target_type": st["target_type"],
             "name": defang(st["name"], 120),
             "path": defang(abs_t, 300),
             "score": score,
@@ -2515,7 +2605,7 @@ def main():
                 qdir = a.qdir or os.path.join(os.path.dirname(os.path.abspath(a.path)), "skillguard_quarantine")
                 out_rep = redact_report(rep) if a.redact else rep
                 dest, report_path = quarantine_skill(a.path, qdir, out_rep)
-                print("Quarantined -> %s (report: %s)" % (dest, report_path))
+                print("Quarantined -> %s (report: %s)" % (dest, report_path), file=sys.stderr)
             return exit_code_for_report(rep)
 
         if a.cmd == "audit":
@@ -2555,8 +2645,7 @@ def main():
                         }
                         pinned += 1
                 save_baseline(bpath, bdata)
-                if fmt == "text":
-                    print("Updated baseline (%d CLEAN/LOW items pinned) -> %s" % (pinned, bpath))
+                print("Updated baseline (%d CLEAN/LOW items pinned) -> %s" % (pinned, bpath), file=sys.stderr)
 
             reps.sort(key=lambda r: (
                 1 if r.get("baseline_status") == "TRUSTED" else 0,
@@ -2577,7 +2666,7 @@ def main():
         if a.cmd == "safe-install":
             qdir = a.qdir or os.path.join(os.path.dirname(os.path.abspath(a.dest)), "skillguard_quarantine")
             rep, moved, report_path, installed = safe_install(
-                a.src, a.dest, qdir, force=a.force, ignore_rules=ignore_rules
+                a.src, a.dest, qdir, force=a.force, ignore_rules=ignore_rules, redact=a.redact
             )
             out_rep = redact_report(rep) if a.redact else rep
             out_rep["installed"] = installed
